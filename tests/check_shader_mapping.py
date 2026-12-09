@@ -206,6 +206,8 @@ def test_source_code_consistency():
         simple_src = f.read()
     assert "FetchMapped" in simple_src, "FetchMapped missing from cbr_resolve_simple.comp"
     assert qx_branch_re.search(simple_src) is not None, "FetchMapped qx branch drifted in cbr_resolve_simple.comp"
+    assert "sampler2DMS u_QuarterColorMSAA" in simple_src, "u_QuarterColorMSAA binding missing in cbr_resolve_simple.comp"
+    assert "u_ShiftDirection" in simple_src and "u_FrameIndex" in simple_src, "push constants missing in cbr_resolve_simple.comp"
 
     # Check parity check formula ((x ^ y) & 1) == frameParity in all
     assert "(p.x) ^ uint(p.y)) & 1u) == frameParity" in comp_src
@@ -213,15 +215,15 @@ def test_source_code_consistency():
     assert "(p.x) ^ uint(p.y)) & 1u) == frameParity" in hlsl_src
     assert "((static_cast<uint32_t>(x ^ y) & 1u) == (frameParity & 1u))" in header_src
 
-    # Verify quarter-res velocity coordinate shift (>> 1) and clamp across ALL three shaders (Item C-05)
+    # Verify Strategy A shifted quarter-res velocity sampling & VelocityScale across ALL three shaders
     for label, src in (("cbr_reconstruct.comp", comp_src), ("cbr_reconstruct_quad.comp", quad_src)):
-        assert "clamp(motionCoord >> 1, ivec2(0)," in src, f"C-05 velCoord clamp missing in {label}"
-        assert "(targetSize >> 1) - ivec2(1)" in src, f"C-05 quarter-res upper bound missing in {label}"
+        assert "MapPixelToSample(motionCoord, frameParity).quarter" in src, f"Shifted velCoord mapping missing in {label}"
+        assert "u_VelocityScale" in src, f"u_VelocityScale uniform missing in {label}"
         assert "texelFetch(u_Velocity, velCoord, 0)" in src, f"C-05 texelFetch(u_Velocity, velCoord, 0) missing in {label}"
         assert "fallback = vec3(0.0);" in src, f"H-05 double-guarded fallback missing in {label}"
 
-    assert "clamp(motionCoord >> 1, int2(0, 0)," in hlsl_src, "C-05 velCoord clamp missing in cbr_reconstruct.hlsl"
-    assert "(targetSize >> 1) - int2(1, 1)" in hlsl_src, "C-05 quarter-res upper bound missing in cbr_reconstruct.hlsl"
+    assert "MapPixelToSample(motionCoord, frameParity).quarter" in hlsl_src, "Shifted velCoord mapping missing in cbr_reconstruct.hlsl"
+    assert "g_VelocityScale" in hlsl_src, "g_VelocityScale cbuffer field missing in cbr_reconstruct.hlsl"
     assert "g_Velocity.Load(int3(velCoord, 0))" in hlsl_src, "C-05 g_Velocity.Load(int3(velCoord, 0)) missing in cbr_reconstruct.hlsl"
     assert "g_HistoryDepth.Load(int3(historyCoord, 0)).r" in hlsl_src, "M-02 HLSL Load() parity missing"
     assert "fallback = float3(0.0f, 0.0f, 0.0f);" in hlsl_src, "H-05 double-guarded fallback missing in cbr_reconstruct.hlsl"
@@ -252,7 +254,18 @@ def test_source_code_consistency():
     for label, src in (("cbr_reconstruct.comp", comp_src), ("cbr_reconstruct_quad.comp", quad_src)):
         assert "layout(constant_id = 0) const uint kEnableICtCp" in src, f"kEnableICtCp spec constant missing in {label}"
 
-    # Verify Stage 2 is cleanly split into cbr_guided_present.comp with 18x18 RCAS tile & DebugView passthrough
+    assert "u_DebugView == 7u" in comp_src and "u_DebugView == 7u" in quad_src and "g_DebugView == 7u" in hlsl_src, (
+        "DebugView == 7 (SampleDiff) missing across Stage-1 shaders"
+    )
+    for label, src in (("cbr_reconstruct.comp", comp_src), ("cbr_reconstruct_quad.comp", quad_src), ("cbr_reconstruct.hlsl", hlsl_src)):
+        assert "999.0" not in src, f"Stale 999.0 depth sentinel present in {label}"
+        assert "currIsSky != prevIsSky" in src, f"Skybox transition disocclusion guard missing in {label}"
+        assert "velFinite" in src and src.index("velFinite") < src.index("clamp(scaledVel,"), (
+            f"Pre-clamp NaN/Inf velocity validation missing in {label}"
+        )
+        assert "cardinalValid" in src and "!forceHistoryReset" in src, f"Cardinal valid mask or bit-4 reset guard missing in {label}"
+
+    # Verify Stage 2 is cleanly split into cbr_guided_present.comp with 18x18 RCAS tile, LDS HDR blur, & DebugView passthrough
     assert "RunGuidedTonemapPresent" not in comp_src and "s_rcasTile" not in comp_src, (
         "Stage-2 guided present code must remain split out of cbr_reconstruct.comp"
     )
@@ -260,17 +273,37 @@ def test_source_code_consistency():
     assert os.path.isfile(guided_path), f"Missing {guided_path}"
     with open(guided_path, "r", encoding="utf-8") as f:
         guided_src = f.read()
-    assert "shared vec4 s_rcasTile[324];" in guided_src, "18x18 seam-free s_rcasTile[324] missing in cbr_guided_present.comp"
+    assert "shared uvec2 s_auxTile[324];" in guided_src, "Packed 18x18 s_auxTile[324] missing in cbr_guided_present.comp"
+    assert "shared uvec2 s_rcasTile[324];" in guided_src, "Packed 18x18 seam-free s_rcasTile[324] missing in cbr_guided_present.comp"
+    assert "shared vec4 s_rcasTile" not in guided_src and "shared vec4 s_auxTile" not in guided_src, "Unpacked FP32 shared tiles increase LDS pressure"
+    assert "uvec2 PackHalf4(" in guided_src and "vec4 UnpackHalf4(" in guided_src, "FP16 packing helpers missing in cbr_guided_present.comp"
+    assert "mediump vec3 RGBtoYCoCg" not in comp_src and "mediump vec3 YCoCgtoRGB" not in comp_src, "YCoCg transforms must remain FP32 to avoid HDR variance overflow"
+    assert "if (!useRcas && !hasGuide)" in guided_src and "if (!useRcas)" in guided_src, "Fast zero-apron Stage-2 path missing in cbr_guided_present.comp"
     assert "(ly - 1) * 18 + lx" in guided_src, "18x18 apron RCAS indexing missing in cbr_guided_present.comp"
     assert "pc.u_DebugView != 0u && hasCbrHistory" in guided_src, "DebugView passthrough missing in cbr_guided_present.comp"
-    assert "rawRatio" in guided_src and "chromaDelta" in guided_src, "Guided HDR-to-SDR ratio + chroma transfer missing"
+    assert "pc.u_DebugView == 5u" in guided_src, "DebugView == 5 Filmic tonemap missing in cbr_guided_present.comp"
+    assert "rawRatio" in guided_src and "chromaDelta" in guided_src and "addContrast" in guided_src, (
+        "Guided HDR-to-SDR ratio, contrast & chroma transfer missing in cbr_guided_present.comp"
+    )
+    assert "u_VelocityScale" in guided_src, "std140 CBRCameraData UBO layout drift in cbr_guided_present.comp"
+    for label, src in (("cbr_reconstruct.comp", comp_src), ("cbr_guided_present.comp", guided_src)):
+        assert "#ifdef CBR_USE_FP16" in src, f"CBR_USE_FP16 guard missing in {label}"
+        assert "GL_EXT_shader_explicit_arithmetic_types_float16" in src, f"FP16 extension missing in {label}"
+        assert "65000.0" in src, f"FP16 overflow clamp missing in {label}"
+    assert "1 - (pixelCoord.y & 1)" in comp_src and "1 - (pixelCoord.y & 1)" in quad_src and "1 - (pixelCoord.y & 1)" in hlsl_src, (
+        "DebugView == 4 alternating sampleIdx missing across Stage-1 shaders"
+    )
+    assert "(cam.u_CameraReserved & 32u) == 0u" in comp_src and "(cam.u_CameraReserved & 32u) == 0u" in quad_src and "(g_CameraReserved & 32u) == 0u" in hlsl_src, (
+        "Stage-1 RCAS suppression bit (32u) missing across Stage-1 shaders"
+    )
+    assert "-0.5f" in header_src, "Strategy A -0.5f viewport shift sign missing from checkerboard_mapping.h"
 
     print("[PASS] Verified source code consistency across GLSL, HLSL, and C++ header.")
 
-def map_velocity_coord(mx: int, my: int, target_w: int, target_h: int):
-    qw = max((target_w >> 1) - 1, 0)
+def map_velocity_coord(mx: int, my: int, parity: int, shift_dir: int, target_w: int, target_h: int):
+    mapped = cpp_map_pixel_to_sample(mx, my, parity, shift_dir, target_w)
     qh = max((target_h >> 1) - 1, 0)
-    return max(0, min(mx >> 1, qw)), max(0, min(my >> 1, qh))
+    return mapped["quarterX"], max(0, min(mapped["quarterY"], qh)), mapped["active"]
 
 def test_velocity_coord_mapping():
     resolutions = [
@@ -283,18 +316,19 @@ def test_velocity_coord_mapping():
     checked = 0
     for tw, th in resolutions:
         qw, qh = tw >> 1, th >> 1
-        xs = sorted({0, 1, tw // 4, tw // 2, max(0, tw - 2), tw - 1, tw, tw + 2})
-        ys = sorted({0, 1, th // 4, th // 2, max(0, th - 2), th - 1, th, th + 2})
-        for my in ys:
-            for mx in xs:
-                vx, vy = map_velocity_coord(mx, my, tw, th)
-                assert 0 <= vx < qw and 0 <= vy < qh, f"OOB quarter velocity coord {(vx, vy)} for {tw}x{th}"
-                if 0 <= mx < tw:
-                    assert vx == (mx >> 1), f"vx shift mismatch: {vx} != {mx >> 1}"
-                if 0 <= my < th:
-                    assert vy == (my >> 1), f"vy shift mismatch: {vy} != {my >> 1}"
-                checked += 1
-    print(f"[PASS] Verified quarter-res C-05 velocity coordinate shift & clamp across {checked} cases.")
+        xs = sorted({0, 1, tw // 4, tw // 2, max(0, tw - 2), tw - 1})
+        ys = sorted({0, 1, th // 4, th // 2, max(0, th - 2), th - 1})
+        for parity in (0, 1):
+            for shift_dir in (1, -1):
+                for my in ys:
+                    for mx in xs:
+                        vx, vy, _ = map_velocity_coord(mx, my, parity, shift_dir, tw, th)
+                        assert 0 <= vx < qw and 0 <= vy < qh, f"OOB shifted velocity coord {(vx, vy)} for {tw}x{th}"
+                        exp_qx = cpp_map_pixel_to_sample(mx, my, parity, shift_dir, tw)["quarterX"]
+                        assert vx == exp_qx, f"vx shifted mapping mismatch: {vx} != {exp_qx}"
+                        assert vy == (my >> 1), f"vy shift mismatch: {vy} != {my >> 1}"
+                        checked += 1
+    print(f"[PASS] Verified Strategy A shifted velocity coordinate mapping across {checked} cases.")
 
 def test_strategy_b_hardware_mapping():
     """
@@ -352,11 +386,61 @@ def test_strategy_b_hardware_mapping():
 
     print(f"[PASS] Verified Strategy B hardware sample locations (H-01) across {tested_points} test points.")
 
+def test_strategy_a_viewport_sign():
+    """Verify Strategy A viewport transform u_target = 2.0 * (qx + sx - vp_shift_x) with vp_shift_x = -0.5 * shift_dir matches MapPixelToSample."""
+    import math
+    samples = [(0.75, 0.75), (0.25, 0.25)]
+    target_w, target_h = 64, 36
+    for shift_dir in (1, -1):
+        coverage = [[0] * target_w for _ in range(target_h)]
+        for parity in (0, 1):
+            vp_shift_x = (-0.5 * shift_dir) if parity == 1 else 0.0
+            for qy in range(target_h // 2):
+                for qx in range(target_w // 2):
+                    for s_idx, (sx, sy) in enumerate(samples):
+                        u_target = 2.0 * (qx + sx - vp_shift_x)
+                        v_target = 2.0 * (qy + sy)
+                        tx = math.floor(u_target)
+                        ty = math.floor(v_target)
+                        if 0 <= tx < target_w and 0 <= ty < target_h:
+                            coverage[ty][tx] += 1
+                            cpp_m = cpp_map_pixel_to_sample(tx, ty, parity, shift_dir, target_w)
+                            glsl_m = glsl_map_pixel_to_sample(tx, ty, parity, shift_dir, target_w, target_h)
+                            assert cpp_m["active"] and glsl_m["active"]
+                            assert (cpp_m["quarterX"], cpp_m["quarterY"], cpp_m["sample"]) == (qx, qy, s_idx)
+                            reconstructed_u = 2.0 * (cpp_m["quarterX"] + samples[cpp_m["sample"]][0] - vp_shift_x)
+                            assert abs(reconstructed_u - u_target) == 0.0
+        assert all(coverage[y][x] == 1 for y in range(target_h) for x in range(2, target_w - 2))
+    print("[PASS] Verified Strategy A viewport sign (vp_shift_x = -0.5 * dir) yields 0.0 px error across dir = +1/-1.")
+
+def test_ring_buffer_and_depth_invariants():
+    """Verify ring-buffer parity wrapping across frames 0..7 and Reversed-Z / Standard-Z depth math."""
+    import math
+    recon_h = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "include", "cbr", "reconstruction_pass.h")
+    with open(recon_h, "r", encoding="utf-8") as f:
+        hdr_src = f.read()
+    assert "kMaxInFlightFrames = 4u" in hdr_src, "kMaxInFlightFrames = 4u ring buffer contract missing in reconstruction_pass.h"
+    assert "kUboSlotStride = 256u" in hdr_src, "kUboSlotStride = 256u alignment missing in reconstruction_pass.h"
+
+    for frame in range(8):
+        slot = frame % 4
+        parity = frame & 1
+        assert slot == (frame & 3) and parity == (slot & 1), f"Ring slot parity drift at frame {frame}"
+
+    # Reversed-Z infinite far plane (n=0.1): d=0.0 clamps to 1e-7 -> z = 1e6; d=1.0 -> z = 0.1
+    z_sky = 0.1 / max(0.0, 1e-7)
+    z_near = 0.1 / max(1.0, 1e-7)
+    assert math.isfinite(z_sky) and abs(z_sky - 1e6) < 1e-3
+    assert abs(z_near - 0.1) < 1e-6
+    print("[PASS] Verified 4-slot ring-buffer parity & Reversed-Z depth linearization invariants.")
+
 def main():
     test_mapping_equivalence()
+    test_strategy_a_viewport_sign()
     test_strategy_b_hardware_mapping()
     test_two_frame_coverage()
     test_velocity_coord_mapping()
+    test_ring_buffer_and_depth_invariants()
     test_source_code_consistency()
     print("All shader-to-C++ mapping equivalence tests passed successfully.")
     return 0

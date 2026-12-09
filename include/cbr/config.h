@@ -44,7 +44,8 @@ enum class DebugViewMode : uint32_t {
     MotionVectors = 3,
     QuarterResRaw = 4,
     SpatialUpscaleBaseline = 5,
-    RawStage1Hdr = 6
+    RawStage1Hdr = 6,
+    SampleDiff = 7
 };
 
 struct CBRConfig {
@@ -76,6 +77,9 @@ struct CBRConfig {
     float           depthFar{ 0.0f }; // 0.0 = infinite far plane (Reversed only)
     // 5-tap RCAS contrast-adaptive sharpening strength (0.0 = disabled, 1.0 = max).
     float           sharpeningStrength{ 0.0f };
+    // Optional X/Y motion vector multiplier (1.0 = identity; -1.0 = invert axis without recompiling shaders).
+    float           velocityScaleX{ 1.0f };
+    float           velocityScaleY{ 1.0f };
     // Camera-only depth unprojection fallback when sampled velocity is zeroed/unbound.
     bool            enableCameraMotionFallback{ false };
 
@@ -101,7 +105,7 @@ struct CBRConfig {
 
     // Debug
     bool        showOverlay{ false };
-    uint32_t    debugView{ 0 }; // 0=Normal, 1=Mask, 2=Disocclusion, 3=Motion, 4=Raw, 5=SpatialUpscaleBaseline, 6=RawStage1Hdr
+    uint32_t    debugView{ 0 }; // 0=Normal, 1=Mask, 2=Disocclusion, 3=Motion, 4=Raw, 5=SpatialUpscaleBaseline, 6=RawStage1Hdr, 7=SampleDiff
     bool        logToFile{ true };
     std::string logLevel{ "Info" };
 };
