@@ -5817,6 +5817,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     }
     void* velocityBindResource = nullptr;
     uint32_t velocitySrvFmt = 0;
+    uint32_t velocityBindSamples = 1u; // sample count of the BOUND resource (for SRV dimension)
     const bool velocityNeedsResolve = (velocityResource != nullptr && velocitySamples > 1u);
     if (velocityNeedsResolve) {
         if (!dx12.velocity.resource) {
@@ -5825,13 +5826,16 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
         velocitySrvFmt = DxgiTypedFormatForTypeless(dx12.velocity.format);
         if (velocitySrvFmt == 0u) return false;
         velocityBindResource = dx12.velocity.resource;
+        velocityBindSamples = dx12.velocity.samples; // own resolve target is single-sample
     } else if (velocityResource != nullptr) {
         velocitySrvFmt = DxgiTypedFormatForTypeless(velocityDxgiFormat);
         if (velocitySrvFmt == 0u) return false;
         velocityBindResource = velocityResource;
+        velocityBindSamples = velocitySamples;
     } else {
         velocityBindResource = dx12.dummyFloat2.resource;
         velocitySrvFmt = dxgi_format::kR16G16Float;
+        velocityBindSamples = 1u;
     }
     uint32_t reactiveSrvFmt = 0;
     if (reactiveResource) {
@@ -6013,7 +6017,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     makeSrv(depthResource, depthSrvFmt, depthSamples, 1u);
     makeSrv(histReadColor, dx12.historyColor[readIdx].format, 1u, 2u);
     makeSrv(histReadDepth, dx12.historyDepth[readIdx].format, 1u, 3u);
-    makeSrv(velocityBindResource, velocitySrvFmt, 1u, 4u);
+    makeSrv(velocityBindResource, velocitySrvFmt, velocityBindSamples, 4u);
     if (temporal) {
         if (reactiveResource) {
             makeSrv(reactiveResource, reactiveSrvFmt, 1u, 5u);
