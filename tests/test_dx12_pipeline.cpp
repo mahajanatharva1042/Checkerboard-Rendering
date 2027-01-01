@@ -1485,8 +1485,9 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
     const bool hooksInstalled = cbr::HookManager::Get().InstallDX12Hooks();
     CHECK(hooksInstalled, "InstallDX12Hooks must succeed on this runner (coverage must not silently skip)");
     if (!hooksInstalled) return;
-    // Small dims so a 64x64 2xMSAA texture qualifies as a capture candidate.
-    cbr::RenderTargetManager::Get().Initialize(128, 128);
+    // 720p dims (above kMinTargetWidth=720) so a quarter-size 2xMSAA texture
+    // qualifies as a capture candidate.
+    cbr::RenderTargetManager::Get().Initialize(1280, 720);
 
     ComPtr<ID3D12DescriptorHeap> rtvHeap;
     {
@@ -1496,7 +1497,7 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
         h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         CHECK(SUCCEEDED(fx.device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&rtvHeap))), "subtest RTV heap");
     }
-    auto tex = fx.CreateTex(64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT, 2,
+    auto tex = fx.CreateTex(640, 360, DXGI_FORMAT_R16G16B16A16_FLOAT, 2,
                             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
     CHECK(tex != nullptr, "subtest MSAA capture tex");
     if (!tex || !rtvHeap) {
