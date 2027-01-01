@@ -1013,6 +1013,51 @@ static DX12GpuProfile QueryDX12GpuProfile(void* d3d12Device) {
     return prof;
 }
 
+// Packs plan items back-to-back using driver-reported allocation sizes and
+// alignments (GetResourceAllocationInfo = device vmt[25]; the 16-byte
+// D3D12_RESOURCE_ALLOCATION_INFO return uses the hidden sret pointer like
+// ID3D12CommandQueue::GetDesc). Returns false on any invalid descriptor.
+static bool ComputeDx12PoolLayout(void* d3d12Device, std::vector<Dx12PlacedPlanItem>& plan,
+                                  uint64_t& outHeapSize, uint64_t& outAlignment) {
+    outHeapSize = 0;
+    outAlignment = 65536u; // D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
+    if (!d3d12Device || plan.empty()) return false;
+    void** devVmt = *reinterpret_cast<void***>(d3d12Device);
+    if (!devVmt || !devVmt[25]) return false;
+    struct AllocInfo { uint64_t sizeInBytes; uint64_t alignment; };
+    static_assert(sizeof(AllocInfo) == 16, "D3D12_RESOURCE_ALLOCATION_INFO size mismatch");
+    typedef void (__stdcall *PFN_GetResourceAllocationInfo)(void*, AllocInfo*, uint32_t, uint32_t, const MinimalD3D12ResourceDesc*);
+    auto pfnGetAllocInfo = reinterpret_cast<PFN_GetResourceAllocationInfo>(devVmt[25]);
+    auto alignUp = [](uint64_t value, uint64_t alignment) -> uint64_t {
+        return (value + alignment - 1u) & ~(alignment - 1u);
+    };
+    uint64_t cursor = 0;
+    uint64_t maxAlign = 65536u;
+    for (auto& item : plan) {
+        MinimalD3D12ResourceDesc desc{};
+        desc.Dimension = kD3D12ResourceDimensionTexture2D;
+        desc.Width = item.width;
+        desc.Height = item.height;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = item.format;
+        desc.SampleDesc = { item.samples, 0 };
+        desc.Layout = kD3D12TextureLayoutUnknown;
+        desc.Flags = item.flags;
+        AllocInfo info{};
+        pfnGetAllocInfo(d3d12Device, &info, 0u /* CreationNodeMask */, 1u, &desc);
+        if (info.sizeInBytes == UINT64_MAX) return false;
+        const uint64_t align = (info.alignment > 0) ? info.alignment : 65536u;
+        if (align > maxAlign) maxAlign = align;
+        cursor = alignUp(cursor, align);
+        item.heapOffset = cursor;
+        cursor += info.sizeInBytes;
+    }
+    outAlignment = maxAlign;
+    outHeapSize = alignUp(cursor, maxAlign);
+    return outHeapSize > 0;
+}
+
 // Ordered pool plan for every persistent DX12 texture (single source of
 // truth for both the committed creation path and the placed-heap pool).
 std::vector<Dx12PlacedPlanItem> RenderTargetManager::BuildDx12PoolPlan(const TargetDimensions& dims) {
@@ -1183,7 +1228,19 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
 
     // Single resource table drives creation (step 2; the placed-heap pool in
     // step 4 consumes the same plan). Order and failure semantics unchanged.
-    const std::vector<Dx12PlacedPlanItem> poolPlan = BuildDx12PoolPlan(dims);
+    std::vector<Dx12PlacedPlanItem> poolPlan = BuildDx12PoolPlan(dims);
+    {
+        uint64_t poolHeapSize = 0;
+        uint64_t poolAlignment = 0;
+        if (ComputeDx12PoolLayout(d3d12Device, poolPlan, poolHeapSize, poolAlignment)) {
+            CBR_LOG_INFO("DX12 pool layout: %zu textures, heapSize=%llu bytes, alignment=%llu",
+                         poolPlan.size(),
+                         static_cast<unsigned long long>(poolHeapSize),
+                         static_cast<unsigned long long>(poolAlignment));
+        } else {
+            CBR_LOG_WARN("DX12 pool layout: GetResourceAllocationInfo failed; committed path used.");
+        }
+    }
     bool poolOk = true;
     for (const auto& item : poolPlan) {
         if (!createTex(item.width, item.height, item.format, item.samples, item.flags, item.initialState, *item.target)) {

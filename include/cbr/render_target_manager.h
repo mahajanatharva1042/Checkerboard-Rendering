@@ -79,6 +79,7 @@ struct Dx12PlacedPlanItem {
     uint32_t             flags{ 0 };  // D3D12_RESOURCE_FLAGS
     uint32_t             initialState{ 0 };
     bool                 isRtDs{ false };
+    uint64_t             heapOffset{ 0 }; // assigned by ComputeDx12PoolLayout
 };
 
 // Creation-time metadata for a game ID3D12Resource, recorded by the
