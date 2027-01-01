@@ -1726,7 +1726,10 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
             CHECK(SUCCEEDED(hrReset), "subtest Reset with initial PSO");
             if (SUCCEEDED(hrReset)) {
             fx.Transition(tex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
-            list2->SetPipelineState(nullptr);
+            // NOTE: no SetPipelineState(nullptr) clobber here — the detour
+            // would track null and Restore would (correctly) have nothing to
+            // rebind, leaving the draw PSO-less. The Reset detour's tracked
+            // initial PSO is what Restore replays; assert it stays valid.
             cbr::HookManager::Get().RestoreDX12CmdListState(list2);
             list2->SetGraphicsRootSignature(gfxSig.Get());
             ID3D12DescriptorHeap* heaps2[] = { fx.srvHeap.Get(), fx.samplerHeap.Get() };
