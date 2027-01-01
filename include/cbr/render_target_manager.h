@@ -352,7 +352,7 @@ private:
 
     // Builds the ordered DX12 pool plan for the given dims (pure; no locks,
     // no device calls). quarterSamples/quarterState/flags derived here.
-    [[nodiscard]] std::vector<Dx12PlacedPlanItem> BuildDx12PoolPlan(const TargetDimensions& dims) const;
+    [[nodiscard]] std::vector<Dx12PlacedPlanItem> BuildDx12PoolPlan(const TargetDimensions& dims);
 
     mutable std::shared_mutex m_mutex;
     mutable std::unordered_map<void*, std::unordered_map<void*, uint32_t>> m_layoutByCmdBuffer;

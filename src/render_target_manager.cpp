@@ -1015,7 +1015,7 @@ static DX12GpuProfile QueryDX12GpuProfile(void* d3d12Device) {
 
 // Ordered pool plan for every persistent DX12 texture (single source of
 // truth for both the committed creation path and the placed-heap pool).
-std::vector<Dx12PlacedPlanItem> RenderTargetManager::BuildDx12PoolPlan(const TargetDimensions& dims) const {
+std::vector<Dx12PlacedPlanItem> RenderTargetManager::BuildDx12PoolPlan(const TargetDimensions& dims) {
     const uint32_t quarterSamples = (dims.msaaSamples == 1u) ? 1u : 2u;
     // Multisampled resources may only be created in (and sampled from via
     // resolve) the COMMON state; NON_PIXEL_SHADER_RESOURCE is invalid for
