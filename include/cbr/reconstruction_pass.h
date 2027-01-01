@@ -498,6 +498,9 @@ private:
     // Phase 2/3: FSR 2 temporal PSO (SRV range t0..t6 incl. reactive masks).
     std::atomic<void*>        m_d3d12TemporalRootSignature{ nullptr };
     std::atomic<void*>        m_d3d12TemporalPipelineState{ nullptr };
+    // Direct-out temporal variant (writes FSR2 output directly, no copy-back).
+    std::atomic<void*>        m_d3d12TemporalDirectRootSignature{ nullptr };
+    std::atomic<void*>        m_d3d12TemporalDirectPipelineState{ nullptr };
     std::atomic<bool>         m_dx12Fp16Enabled{ false };
     std::atomic<bool>         m_dx12Fsr2Active{ false };
     // P0-4 blit pipeline (1x history -> MSAA target via graphics PSO).

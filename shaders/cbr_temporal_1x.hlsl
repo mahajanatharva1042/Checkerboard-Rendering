@@ -4,11 +4,12 @@
  *   t0 color (render res), t1 depth, t2 history color, t3 history depth, t4 velocity,
  *   t5 reactive mask, t6 transparency/composition mask; u0 history color write, u1 history depth write.
  * DX12 host differences vs the Vulkan path (intentional, documented):
- *   - LDS tile stores FP32 float4 color instead of packed FP16 uvec2 (same values, more LDS pressure).
+ *   - LDS tile stores float4 color (half4 packed in FP16 variants, easing LDS occupancy on GCN).
  *   - Full-res history depth is written by this shader (u1); the Vulkan host instead maintains a
  *     separate render-res prevDepth copy. The depth test scales by the bound texture size, so both
  *     contracts are equivalent for the disocclusion test.
- *   - No DIRECT_OUT variant: the DX12 host copies the history write into the FSR 2 output.
+ *   - DIRECT_OUT variant (u2 = FSR2 output) writes the final color directly to the destination,
+ *     eliminating the host copy-back; the DX12 host selects it when available.
  * Compile with -DCBR_NO_LDS=1 for the hardware-bilinear no-LDS fast path (mirrors the GLSL variant).
  * Compile with -DCBR_USE_FP16=1 (SM 6.2) for half-typed Karis/clamp math with +/-65000 clamps.
  */
@@ -39,6 +40,9 @@ SamplerState g_PointClampSampler  : register(s1);
 
 RWTexture2D<float4> g_OutputImage : register(u0);      // Full-res history color write
 RWTexture2D<float>  g_OutputDepth : register(u1);      // Full-res history depth write (DX12 host contract)
+#ifdef CBR_DIRECT_OUT
+RWTexture2D<float4> g_DirectOutput : register(u2);     // FSR2 output write (direct-out variant)
+#endif
 
 cbuffer CBRConstants : register(b0)
 {
@@ -74,8 +78,15 @@ cbuffer CBRCameraData : register(b1)
 };
 
 #ifndef CBR_NO_LDS
-// Dynamic 18x18 max shared tile (constant stride 18): FP32 color + FP32 depth.
+// Dynamic 18x18 max shared tile (constant stride 18). FP16 variants pack the
+// color tile to half4 (2592 B vs 5184 B), easing LDS occupancy on GCN/Vega;
+// the SM6.0 variant keeps float4 (no half storage types there). Depth stays
+// FP32 for disocclusion precision.
+#ifdef CBR_USE_FP16
+groupshared half4 s_col[324];
+#else
 groupshared float4 s_col[324];
+#endif
 groupshared float s_dep[324];
 #endif
 
@@ -285,6 +296,9 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID,
         if (pixelCoord.x < targetSize.x && pixelCoord.y < targetSize.y)
         {
             g_OutputImage[pixelCoord] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+#ifdef CBR_DIRECT_OUT
+            g_DirectOutput[pixelCoord] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+#endif
             g_OutputDepth[pixelCoord] = 0.0f;
         }
         return;
@@ -575,6 +589,9 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID,
 
     finalColor = SafeColor(finalColor);
     g_OutputImage[pixelCoord] = float4(finalColor, 1.0f);
+#ifdef CBR_DIRECT_OUT
+    g_DirectOutput[pixelCoord] = float4(finalColor, 1.0f);
+#endif
     // DX12 host contract: write full-res history depth for the next frame's test.
     float outDepth = currentDepth;
     if (isnan(outDepth) || isinf(outDepth))

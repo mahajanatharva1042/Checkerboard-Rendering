@@ -299,6 +299,8 @@ if(CBR_DXC)
     cbr_add_dxc_shader(cbr_temporal_1x_fp16 cs_6_2 cbr_temporal_1x.hlsl "CBR_USE_FP16=1;-enable-16bit-types")
     cbr_add_dxc_shader(cbr_temporal_1x_nolds cs_6_0 cbr_temporal_1x.hlsl "CBR_NO_LDS=1")
     cbr_add_dxc_shader(cbr_temporal_1x_nolds_fp16 cs_6_2 cbr_temporal_1x.hlsl "CBR_NO_LDS=1;CBR_USE_FP16=1;-enable-16bit-types")
+    cbr_add_dxc_shader(cbr_temporal_1x_direct cs_6_0 cbr_temporal_1x.hlsl "CBR_DIRECT_OUT=1")
+    cbr_add_dxc_shader(cbr_temporal_1x_direct_fp16 cs_6_2 cbr_temporal_1x.hlsl "CBR_DIRECT_OUT=1;CBR_USE_FP16=1;-enable-16bit-types")
     # P0-4: fullscreen-triangle blit VS/PS (1x history -> MSAA RTV).
     add_custom_command(
         OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_blit_vs.dxil

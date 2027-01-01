@@ -612,6 +612,48 @@ struct MinimalD3D12RootSignatureDesc {
     uint32_t                        Flags;
 };
 
+// D3D12_STATIC_SAMPLER_DESC (52 bytes). Static samplers live in the root
+// signature (no D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER heap binding needed and
+// no sampler descriptor-table root parameter / DWORD budget consumed).
+struct MinimalD3D12StaticSamplerDesc {
+    uint32_t Filter;
+    uint32_t AddressU;
+    uint32_t AddressV;
+    uint32_t AddressW;
+    float    MipLODBias;
+    uint32_t MaxAnisotropy;
+    uint32_t ComparisonFunc;
+    uint32_t BorderColor;
+    float    MinLOD;
+    float    MaxLOD;
+    uint32_t ShaderRegister;
+    uint32_t RegisterSpace;
+    uint32_t ShaderVisibility;
+};
+static_assert(sizeof(MinimalD3D12StaticSamplerDesc) == 52, "D3D12_STATIC_SAMPLER_DESC size mismatch");
+
+// s0 = linear clamp, s1 = point clamp (matches the RTM sampler heap contents
+// the descriptor-table params used to bind).
+inline void FillDefaultStaticSamplers(MinimalD3D12StaticSamplerDesc out[2]) {
+    constexpr uint32_t kFilterMinMagMipPoint = 0x0;
+    constexpr uint32_t kFilterMinMagMipLinear = 0x15;
+    constexpr uint32_t kAddressModeClamp = 3;
+    for (uint32_t i = 0; i < 2u; ++i) {
+        MinimalD3D12StaticSamplerDesc& s = out[i];
+        s.Filter = (i == 0u) ? kFilterMinMagMipLinear : kFilterMinMagMipPoint;
+        s.AddressU = s.AddressV = s.AddressW = kAddressModeClamp;
+        s.MipLODBias = 0.0f;
+        s.MaxAnisotropy = 1u;
+        s.ComparisonFunc = 0u; // NONE
+        s.BorderColor = 0u;
+        s.MinLOD = 0.0f;
+        s.MaxLOD = 3.4028235e38f;
+        s.ShaderRegister = i;
+        s.RegisterSpace = 0u;
+        s.ShaderVisibility = 0u; // ALL
+    }
+}
+
 struct MinimalD3D12ShaderBytecode {
     const void* pShaderBytecode;
     size_t      BytecodeLength;
@@ -2391,9 +2433,13 @@ bool ReconstructionPass::CreateDX12Pipeline() {
     // 2. Serialize root signature matching shaders/cbr_reconstruct.hlsl (b0 constants, t0..t4 SRVs, u0..u1 UAVs, s0..s1 Samplers, b1 camera CBV)
     MinimalD3D12DescriptorRange srvRange{ kD3D12DescriptorRangeSRV, 5, 0, 0, 0xFFFFFFFFu };
     MinimalD3D12DescriptorRange uavRange{ kD3D12DescriptorRangeUAV, 2, 0, 0, 0xFFFFFFFFu };
-    MinimalD3D12DescriptorRange samplerRange{ kD3D12DescriptorRangeSampler, 2, 0, 0, 0xFFFFFFFFu };
 
-    MinimalD3D12RootParameter rootParams[5]{};
+    // Samplers are STATIC (s0 linear-clamp, s1 point-clamp): no sampler
+    // descriptor-table parameter and no sampler heap binding at dispatch.
+    MinimalD3D12StaticSamplerDesc staticSamplers[2]{};
+    FillDefaultStaticSamplers(staticSamplers);
+
+    MinimalD3D12RootParameter rootParams[4]{};
     rootParams[0].ParameterType = kD3D12RootParamType32BitConstants;
     rootParams[0].Constants = { 0, 0, static_cast<uint32_t>(sizeof(ReconstructionPushConstants) / 4u) };
     rootParams[0].ShaderVisibility = kD3D12ShaderVisibilityAll;
@@ -2406,17 +2452,15 @@ bool ReconstructionPass::CreateDX12Pipeline() {
     rootParams[2].DescriptorTable = { 1, &uavRange };
     rootParams[2].ShaderVisibility = kD3D12ShaderVisibilityAll;
 
-    rootParams[3].ParameterType = kD3D12RootParamTypeDescriptorTable;
-    rootParams[3].DescriptorTable = { 1, &samplerRange };
+    rootParams[3].ParameterType = kD3D12RootParamTypeCBV;
+    rootParams[3].Descriptor = { 1, 0 };
     rootParams[3].ShaderVisibility = kD3D12ShaderVisibilityAll;
 
-    rootParams[4].ParameterType = kD3D12RootParamTypeCBV;
-    rootParams[4].Descriptor = { 1, 0 };
-    rootParams[4].ShaderVisibility = kD3D12ShaderVisibilityAll;
-
     MinimalD3D12RootSignatureDesc rsDesc{};
-    rsDesc.NumParameters = 5;
+    rsDesc.NumParameters = 4;
     rsDesc.pParameters = rootParams;
+    rsDesc.NumStaticSamplers = 2;
+    rsDesc.pStaticSamplers = staticSamplers;
 
     void* rsBlob = nullptr;
     void* rsErrBlob = nullptr;
@@ -2580,6 +2624,10 @@ void ReconstructionPass::DestroyDX12Pipeline() {
         ReleaseBlobOrCom(temporalPso);
         void* temporalRoot = m_d3d12TemporalRootSignature.exchange(nullptr, std::memory_order_acq_rel);
         ReleaseBlobOrCom(temporalRoot);
+        void* directPso = m_d3d12TemporalDirectPipelineState.exchange(nullptr, std::memory_order_acq_rel);
+        ReleaseBlobOrCom(directPso);
+        void* directRoot = m_d3d12TemporalDirectRootSignature.exchange(nullptr, std::memory_order_acq_rel);
+        ReleaseBlobOrCom(directRoot);
     }
     m_dx12Fp16Enabled.store(false, std::memory_order_release);
     m_dx12Fsr2Active.store(false, std::memory_order_release);
@@ -2601,6 +2649,8 @@ void ReconstructionPass::DestroyDX12Pipeline() {
     m_d3d12RootSignature = nullptr;
     m_d3d12TemporalPipelineState.store(nullptr, std::memory_order_release);
     m_d3d12TemporalRootSignature.store(nullptr, std::memory_order_release);
+    m_d3d12TemporalDirectPipelineState.store(nullptr, std::memory_order_release);
+    m_d3d12TemporalDirectRootSignature.store(nullptr, std::memory_order_release);
     m_dx12Fp16Enabled.store(false, std::memory_order_release);
     m_dx12ZeroCopyActive.store(false, std::memory_order_release);
     DestroyDX12Profiler();
@@ -2678,11 +2728,13 @@ bool ReconstructionPass::CreateDX12TemporalPipeline() {
     }
 
     // Root signature mirrors the main pipeline except SRV range covers t0..t6.
+    // Samplers are STATIC (s0/s1), as in the main pipeline.
     MinimalD3D12DescriptorRange srvRange{ kD3D12DescriptorRangeSRV, 7, 0, 0, 0xFFFFFFFFu };
     MinimalD3D12DescriptorRange uavRange{ kD3D12DescriptorRangeUAV, 2, 0, 0, 0xFFFFFFFFu };
-    MinimalD3D12DescriptorRange samplerRange{ kD3D12DescriptorRangeSampler, 2, 0, 0, 0xFFFFFFFFu };
+    MinimalD3D12StaticSamplerDesc staticSamplers[2]{};
+    FillDefaultStaticSamplers(staticSamplers);
 
-    MinimalD3D12RootParameter rootParams[5]{};
+    MinimalD3D12RootParameter rootParams[4]{};
     rootParams[0].ParameterType = kD3D12RootParamType32BitConstants;
     rootParams[0].Constants = { 0, 0, static_cast<uint32_t>(sizeof(ReconstructionPushConstants) / 4u) };
     rootParams[0].ShaderVisibility = kD3D12ShaderVisibilityAll;
@@ -2692,16 +2744,15 @@ bool ReconstructionPass::CreateDX12TemporalPipeline() {
     rootParams[2].ParameterType = kD3D12RootParamTypeDescriptorTable;
     rootParams[2].DescriptorTable = { 1, &uavRange };
     rootParams[2].ShaderVisibility = kD3D12ShaderVisibilityAll;
-    rootParams[3].ParameterType = kD3D12RootParamTypeDescriptorTable;
-    rootParams[3].DescriptorTable = { 1, &samplerRange };
+    rootParams[3].ParameterType = kD3D12RootParamTypeCBV;
+    rootParams[3].Descriptor = { 1, 0 };
     rootParams[3].ShaderVisibility = kD3D12ShaderVisibilityAll;
-    rootParams[4].ParameterType = kD3D12RootParamTypeCBV;
-    rootParams[4].Descriptor = { 1, 0 };
-    rootParams[4].ShaderVisibility = kD3D12ShaderVisibilityAll;
 
     MinimalD3D12RootSignatureDesc rsDesc{};
-    rsDesc.NumParameters = 5;
+    rsDesc.NumParameters = 4;
     rsDesc.pParameters = rootParams;
+    rsDesc.NumStaticSamplers = 2;
+    rsDesc.pStaticSamplers = staticSamplers;
 
     void* rsBlob = nullptr;
     void* rsErrBlob = nullptr;
@@ -2752,6 +2803,77 @@ bool ReconstructionPass::CreateDX12TemporalPipeline() {
     m_d3d12TemporalRootSignature.store(rootSig, std::memory_order_release);
     m_d3d12TemporalPipelineState.store(pso, std::memory_order_release);
     CBR_LOG_INFO("DX12 FSR 2 temporal RootSignature (%p) and PSO (%p) created (%s).", rootSig, pso, usedShaderName.c_str());
+
+    // Optional direct-out variant (u2 = FSR2 output): writes the final color
+    // to both history (u0) and the destination (u2), eliminating the host
+    // copy-back. Same root layout except the UAV range grows 2 -> 3.
+    {
+        std::vector<std::string> directCandidates;
+        if (preferFp16) {
+            directCandidates.push_back("cbr_temporal_1x_direct_fp16.cso");
+            directCandidates.push_back("cbr_temporal_1x_direct_fp16.dxil");
+        }
+        directCandidates.push_back("cbr_temporal_1x_direct.cso");
+        directCandidates.push_back("cbr_temporal_1x_direct.dxil");
+        std::vector<std::pair<std::string, std::string>> directMacros = compileMacros;
+        directMacros.push_back({ "CBR_DIRECT_OUT", "1" });
+        std::vector<uint8_t> directBytes;
+        void* directBlob = nullptr;
+        std::string directUsedName;
+        if (LoadDX12ShaderBytecode(directCandidates, "cbr_temporal_1x.hlsl", directMacros,
+                                   directBytes, directBlob, &directUsedName)) {
+            MinimalD3D12DescriptorRange directUavRange{ kD3D12DescriptorRangeUAV, 3, 0, 0, 0xFFFFFFFFu };
+            MinimalD3D12RootParameter directParams[4]{};
+            directParams[0] = rootParams[0];
+            directParams[1] = rootParams[1];
+            directParams[2].ParameterType = kD3D12RootParamTypeDescriptorTable;
+            directParams[2].DescriptorTable = { 1, &directUavRange };
+            directParams[2].ShaderVisibility = kD3D12ShaderVisibilityAll;
+            directParams[3] = rootParams[3];
+            MinimalD3D12RootSignatureDesc directDesc{};
+            directDesc.NumParameters = 4;
+            directDesc.pParameters = directParams;
+            directDesc.NumStaticSamplers = 2;
+            directDesc.pStaticSamplers = staticSamplers;
+            void* directBlobSig = nullptr;
+            void* directErrBlob = nullptr;
+            const long hrSerD = pfnSerializeRootSig(&directDesc, kD3D12RootSignatureVersion1, &directBlobSig, &directErrBlob);
+            ReleaseBlobOrCom(directErrBlob);
+            void* directRootSig = nullptr;
+            if (hrSerD >= 0 && directBlobSig) {
+                const long hrRsD = pfnCreateRootSig(m_d3d12Device, 0, GetBlobPtr(directBlobSig), GetBlobSize(directBlobSig), &kIID_ID3D12RootSignature, &directRootSig);
+                if (hrRsD < 0 || !directRootSig) {
+                    ReleaseBlobOrCom(directRootSig);
+                    directRootSig = nullptr;
+                }
+            }
+            ReleaseBlobOrCom(directBlobSig);
+            void* directPso = nullptr;
+            if (directRootSig) {
+                MinimalD3D12ComputePipelineStateDesc directPsoDesc{};
+                directPsoDesc.pRootSignature = directRootSig;
+                directPsoDesc.CS.pShaderBytecode = directBlob ? GetBlobPtr(directBlob) : directBytes.data();
+                directPsoDesc.CS.BytecodeLength = directBlob ? GetBlobSize(directBlob) : directBytes.size();
+                const long hrPsoD = pfnCreatePSO(m_d3d12Device, &directPsoDesc, &kIID_ID3D12PipelineState, &directPso);
+                if (hrPsoD < 0 || !directPso) {
+                    ReleaseBlobOrCom(directPso);
+                    ReleaseBlobOrCom(directRootSig);
+                    directPso = nullptr;
+                    directRootSig = nullptr;
+                }
+            }
+            ReleaseBlobOrCom(directBlob);
+            if (directRootSig && directPso) {
+                m_d3d12TemporalDirectRootSignature.store(directRootSig, std::memory_order_release);
+                m_d3d12TemporalDirectPipelineState.store(directPso, std::memory_order_release);
+                CBR_LOG_INFO("DX12 FSR 2 temporal DIRECT-OUT variant ready (%s).", directUsedName.c_str());
+            } else {
+                CBR_LOG_INFO("DX12 FSR 2 temporal DIRECT-OUT variant unavailable; copy-back path used.");
+            }
+        } else {
+            CBR_LOG_INFO("DX12 FSR 2 temporal DIRECT-OUT variant unavailable; copy-back path used.");
+        }
+    }
     return true;
 #else
     return false;
@@ -2786,6 +2908,11 @@ bool ReconstructionPass::CreateDX12BlitPipeline() {
     MinimalD3D12RootSignatureDesc rsDesc{};
     rsDesc.NumParameters = 1;
     rsDesc.pParameters = rootParams;
+    // PS samples with s0: bind it as a static sampler (no sampler heap needed).
+    MinimalD3D12StaticSamplerDesc blitStaticSamplers[2]{};
+    FillDefaultStaticSamplers(blitStaticSamplers);
+    rsDesc.NumStaticSamplers = 2;
+    rsDesc.pStaticSamplers = blitStaticSamplers;
     void* rsBlob = nullptr;
     void* rsErrBlob = nullptr;
     if (pfnSerializeRootSig(&rsDesc, kD3D12RootSignatureVersion1, &rsBlob, &rsErrBlob) < 0 || !rsBlob) {
@@ -3380,6 +3507,8 @@ void ReconstructionPass::Shutdown() {
     m_d3d12CameraCbvGpuVa = 0;
     m_d3d12TemporalPipelineState.store(nullptr, std::memory_order_release);
     m_d3d12TemporalRootSignature.store(nullptr, std::memory_order_release);
+    m_d3d12TemporalDirectPipelineState.store(nullptr, std::memory_order_release);
+    m_d3d12TemporalDirectRootSignature.store(nullptr, std::memory_order_release);
     m_dx12Fp16Enabled.store(false, std::memory_order_release);
     m_dx12ZeroCopyActive.store(false, std::memory_order_release);
     ClearCameraMatrices();
@@ -6307,10 +6436,21 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
         if (transparencySrvFmt == 0u) return false;
     }
     const bool doCopy = (copyDstResource != nullptr);
-    // P0-4: CopyTextureRegion requires IDENTICAL SampleDesc.Count on both
-    // resources. The history write is single-sample, so an MSAA destination
-    // must go through the graphics blit (RTV render), never a copy.
-    const bool blitToMsaa = doCopy && copyDstSamples > 1u;
+    // Direct-out temporal variant: the shader also writes u2 = the copy
+    // destination, eliminating the copy/blit below (single-sample only).
+    const bool useDirectOut = temporal && doCopy && copyDstSamples == 1u &&
+        m_d3d12TemporalDirectPipelineState.load(std::memory_order_acquire) != nullptr &&
+        m_d3d12TemporalDirectRootSignature.load(std::memory_order_acquire) != nullptr;
+    if (useDirectOut) {
+        rootSignature = m_d3d12TemporalDirectRootSignature.load(std::memory_order_acquire);
+        pipelineState = m_d3d12TemporalDirectPipelineState.load(std::memory_order_acquire);
+    }
+    // P0-4: CopyTextureRegion requires IDENTICAL SampleDesc.Count (and format)
+    // on both resources. The history write is single-sample, so an MSAA or
+    // format-mismatched destination must go through the graphics blit (RTV
+    // render), never a copy. Direct-out writes the destination as a UAV.
+    const bool blitToMsaa = doCopy && !useDirectOut &&
+        (copyDstSamples > 1u || copyDstDxgiFormat != dx12.historyColor[0].format);
     void* blitPso = nullptr;
     if (doCopy) {
         if (copyDstSamples == 0u) {
@@ -6321,7 +6461,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
         if (!dstLinearHdr) {
             return false; // sRGB/typed destinations would corrupt HDR values on blit
         }
-        if (!blitToMsaa && copyDstDxgiFormat != dx12.historyColor[0].format) {
+        if (!blitToMsaa && !useDirectOut && copyDstDxgiFormat != dx12.historyColor[0].format) {
             return false; // copy path still needs an exact format match
         }
         {
@@ -6544,6 +6684,9 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     addStep(preSteps, preCount, histReadDepth, curHistReadDepth, dx12_state::kNonPixelSrv, true);
     addStep(preSteps, preCount, histWriteColor, curHistWriteColor, dx12_state::kUnorderedAccess, true);
     addStep(preSteps, preCount, histWriteDepth, curHistWriteDepth, dx12_state::kUnorderedAccess, true);
+    if (useDirectOut) {
+        addStep(preSteps, preCount, copyDstResource, prevCopyDst, dx12_state::kUnorderedAccess, false);
+    }
     emitBarriers(preSteps, preCount);
 
     // ---- Scratch descriptors for this frame slice ----
@@ -6587,6 +6730,10 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     }
     pfnCreateUAV(m_d3d12Device, histWriteColor, nullptr, nullptr, cpuHandleAt(kDx12ScratchUavOffset));
     pfnCreateUAV(m_d3d12Device, histWriteDepth, nullptr, nullptr, cpuHandleAt(kDx12ScratchUavOffset + 1u));
+    if (useDirectOut) {
+        // u2 = direct FSR2 output (scratch slot +2; exclusive with blit slot 9 use).
+        pfnCreateUAV(m_d3d12Device, copyDstResource, nullptr, nullptr, cpuHandleAt(kDx12ScratchUavOffset + 2u));
+    }
     if (blitToMsaa) {
         // Blit source SRV (spare slot 9) + RTV for the MSAA destination.
         makeSrv(histWriteColor, dx12.historyColor[writeIdx].format, 1u, 9u);
@@ -6639,17 +6786,16 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
         std::memcpy(mapped, &camUniforms, sizeof(camUniforms));
     }
 
-    void* heaps[2] = { dx12.scratchHeap, dx12.samplerHeap };
-    pfnSetHeaps(d3d12CommandList, 2, heaps);
+    void* heaps[1] = { dx12.scratchHeap }; // samplers are static in our root signatures
+    pfnSetHeaps(d3d12CommandList, 1, heaps);
     pfnSetRootSig(d3d12CommandList, rootSignature);
     pfnSetPSO(d3d12CommandList, pipelineState);
     pfnSetConstants(d3d12CommandList, 0, static_cast<uint32_t>(sizeof(pushConstants) / 4u), &pushConstants, 0);
     pfnSetRootTable(d3d12CommandList, 1, rtm.GetDX12ScratchGpuHandle(frameIndex, 0u));
     pfnSetRootTable(d3d12CommandList, 2, rtm.GetDX12ScratchGpuHandle(frameIndex, kDx12ScratchUavOffset));
-    pfnSetRootTable(d3d12CommandList, 3, dx12.samplerGpuHandle);
     if (m_d3d12CameraCbvGpuVa && cmdVmt[37]) {
         auto pfnSetRootCBV = reinterpret_cast<PFN_SetComputeRootConstantBufferView>(cmdVmt[37]);
-        pfnSetRootCBV(d3d12CommandList, 4, GetDX12CameraCbvGpuVaForFrame(frameIndex));
+        pfnSetRootCBV(d3d12CommandList, 3, GetDX12CameraCbvGpuVaForFrame(frameIndex));
     }
 
     const uint32_t groupCountX = (outputWidth + kWorkgroupSizeX - 1u) / kWorkgroupSizeX;
@@ -6667,7 +6813,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     // ---- Post-dispatch barriers (+ optional history -> destination copy) ----
     BarrierStep postSteps[12]{};
     uint32_t postCount = 0;
-    const uint32_t histWritePostState = (doCopy && !blitToMsaa) ? dx12_state::kCopySource : dx12_state::kNonPixelSrv;
+    const uint32_t histWritePostState = (doCopy && !blitToMsaa && !useDirectOut) ? dx12_state::kCopySource : dx12_state::kNonPixelSrv;
     const uint32_t dstPostState = blitToMsaa ? dx12_state::kRenderTarget : dx12_state::kCopyDest;
     addStep(postSteps, postCount, histWriteColor, dx12_state::kUnorderedAccess, histWritePostState, true);
     addStep(postSteps, postCount, histWriteDepth, dx12_state::kUnorderedAccess, dx12_state::kNonPixelSrv, true);
@@ -6683,7 +6829,10 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     if (!velocityNeedsResolve && velocityResource && velocityBindResource == velocityResource) {
         addStep(postSteps, postCount, velocityResource, dx12_state::kNonPixelSrv, prevVelocity, false);
     }
-    if (colorIsCopyDst && doCopy) {
+    if (useDirectOut) {
+        addStep(postSteps, postCount, colorResource, dx12_state::kNonPixelSrv, prevColor, false);
+        addStep(postSteps, postCount, copyDstResource, dx12_state::kUnorderedAccess, prevCopyDst, false);
+    } else if (colorIsCopyDst && doCopy) {
         addStep(postSteps, postCount, colorResource, dx12_state::kNonPixelSrv, dstPostState, false);
     } else {
         addStep(postSteps, postCount, colorResource, dx12_state::kNonPixelSrv, prevColor, false);
@@ -6726,7 +6875,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
         uint32_t restoreCount = 0;
         addStep(restoreSteps, restoreCount, copyDstResource, dx12_state::kRenderTarget, prevCopyDst, false);
         emitBarriers(restoreSteps, restoreCount);
-    } else if (doCopy) {
+    } else if (doCopy && !useDirectOut) {
         // Single-sample destination (sample counts match): legal copy path.
         // P0-1: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX == 0 (PLACED_FOOTPRINT == 1
         // would reinterpret SubresourceIndex as a zeroed footprint -> silent no-op).

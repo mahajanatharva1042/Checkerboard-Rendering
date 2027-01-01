@@ -230,6 +230,7 @@ inline void* GetVulkanLoaderSymbol(void* mod, const char* name) {
 #if defined(_WIN32)
 // Minimal headerless D3D12 ABI structures (Item H-02)
 constexpr uint32_t kDxgiFormatR16G16B16A16Float     = 10;
+constexpr uint32_t kDxgiFormatR11G11B10Float        = 26;
 constexpr uint32_t kDxgiFormatR16G16Float           = 34;
 constexpr uint32_t kDxgiFormatR32Float              = 41;
 constexpr uint32_t kD3D12HeapTypeDefault            = 1;
@@ -1093,10 +1094,15 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
         !createTex(dims.quarterWidth, dims.quarterHeight, kDxgiFormatR16G16Float,
                    1, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV,
                    m_dx12Resources.velocity) ||
-        !createTex(dims.fullWidth, dims.fullHeight, kDxgiFormatR16G16B16A16Float,
+        // DX12 history ping-pong is R11G11B10_FLOAT (32 bpp): halves history
+        // bandwidth vs RGBA16F on bandwidth-starved iGPUs; alpha is unused
+        // (shader writes 1.0) and exponent range matches FP16. The temporal
+        // direct-out variant / graphics blit handle format conversion to the
+        // RGBA16F game output; the copy path requires exact format match.
+        !createTex(dims.fullWidth, dims.fullHeight, kDxgiFormatR11G11B10Float,
                    1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateNonPixelSRV,
                    m_dx12Resources.historyColor[0]) ||
-        !createTex(dims.fullWidth, dims.fullHeight, kDxgiFormatR16G16B16A16Float,
+        !createTex(dims.fullWidth, dims.fullHeight, kDxgiFormatR11G11B10Float,
                    1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateUAV,
                    m_dx12Resources.historyColor[1]) ||
         !createTex(dims.fullWidth, dims.fullHeight, kDxgiFormatR32Float,
