@@ -1702,6 +1702,7 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
         gpso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
         gpso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
         gpso.RasterizerState.DepthClipEnable = TRUE;
+        gpso.RasterizerState.MultisampleEnable = TRUE; // required for SampleDesc.Count=2 PSOs
         gpso.DepthStencilState.DepthEnable = FALSE;
         gpso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
         gpso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;

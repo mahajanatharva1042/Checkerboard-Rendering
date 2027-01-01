@@ -5204,7 +5204,8 @@ bool HookManager::InstallVulkanHooks() {
                 if (existing == target) {
                     // Enable result is load-bearing: a failed enable must not
                     // report success (hook-enable false-success).
-                    if (MH_EnableHook(target) == MH_OK && countsAsCore) hookedAny = true;
+                    const MH_STATUS enableStatus = MH_EnableHook(target);
+                    if ((enableStatus == MH_OK || enableStatus == MH_ERROR_ENABLED) && countsAsCore) hookedAny = true;
                     return;
                 }
             }

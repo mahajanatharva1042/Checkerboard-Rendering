@@ -182,7 +182,7 @@ jobs:
             if ($arg) { $out = & $exe $arg 2>&1 } else { $out = & $exe 2>&1 }
             $rc = $LASTEXITCODE
             $out | ForEach-Object { Write-Host $_ }
-            $out | Select-String "FAIL" | Select-Object -First 20 | ForEach-Object { Write-Host "::error::$($_.Line.Trim())" }
+            $out | Select-String "FAIL|\[validation" | Select-Object -First 30 | ForEach-Object { Write-Host "::error::$($_.Line.Trim())" }
             if ($rc -ne 0) { Write-Host "::error::Test failed: $exe $arg exit=$rc"; $script:failed = $true }
           }
           $failed = $false

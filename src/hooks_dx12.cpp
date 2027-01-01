@@ -1612,7 +1612,10 @@ bool HookManager::InstallDX12Hooks() {
             std::lock_guard<std::mutex> trackedLock(g_dx12HookMutex);
             for (void* existing : g_HookedDX12Targets) {
                 if (existing == target) {
-                    if (MH_EnableHook(target) != MH_OK) {
+                    // Already-enabled is success here (reinstall without
+                    // uninstall): MinHook reports MH_ERROR_ENABLED.
+                    const MH_STATUS enableStatus = MH_EnableHook(target);
+                    if (enableStatus != MH_OK && enableStatus != MH_ERROR_ENABLED) {
                         CBR_LOG_WARN("MinHook: MH_EnableHook failed on retry for %s.", name);
                         return false;
                     }
