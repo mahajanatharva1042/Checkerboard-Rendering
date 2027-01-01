@@ -65,6 +65,22 @@ struct DX12TextureResource {
     uint32_t currentState{ 0 }; // D3D12_RESOURCE_STATE_COMMON = 0
 };
 
+// One planned CBR pool texture (step 2 of the dedicated-pool refactor):
+// the single source of truth for every persistent DX12 texture CreateDX12-
+// Resources allocates, consumed by both the committed fallback path and the
+// placed-heap pool path (step 4). isRtDs marks the tier-1 heap-split
+// category (textures carrying ALLOW_RENDER_TARGET/ALLOW_DEPTH_STENCIL).
+struct Dx12PlacedPlanItem {
+    DX12TextureResource* target{ nullptr };
+    uint32_t             width{ 0 };
+    uint32_t             height{ 0 };
+    uint32_t             format{ 0 }; // DXGI_FORMAT
+    uint32_t             samples{ 1 };
+    uint32_t             flags{ 0 };  // D3D12_RESOURCE_FLAGS
+    uint32_t             initialState{ 0 };
+    bool                 isRtDs{ false };
+};
+
 // Creation-time metadata for a game ID3D12Resource, recorded by the
 // CreateCommittedResource / CreatePlacedResource hooks. Used to identify
 // quarter-resolution 2x MSAA color/depth/velocity attachments (Phase 4) and
@@ -333,6 +349,10 @@ public:
 private:
     RenderTargetManager() = default;
     ~RenderTargetManager() = default;
+
+    // Builds the ordered DX12 pool plan for the given dims (pure; no locks,
+    // no device calls). quarterSamples/quarterState/flags derived here.
+    [[nodiscard]] std::vector<Dx12PlacedPlanItem> BuildDx12PoolPlan(const TargetDimensions& dims) const;
 
     mutable std::shared_mutex m_mutex;
     mutable std::unordered_map<void*, std::unordered_map<void*, uint32_t>> m_layoutByCmdBuffer;

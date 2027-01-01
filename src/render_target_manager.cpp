@@ -1012,6 +1012,62 @@ static DX12GpuProfile QueryDX12GpuProfile(void* d3d12Device) {
     prof.probed = true;
     return prof;
 }
+
+// Ordered pool plan for every persistent DX12 texture (single source of
+// truth for both the committed creation path and the placed-heap pool).
+std::vector<Dx12PlacedPlanItem> RenderTargetManager::BuildDx12PoolPlan(const TargetDimensions& dims) const {
+    const uint32_t quarterSamples = (dims.msaaSamples == 1u) ? 1u : 2u;
+    // Multisampled resources may only be created in (and sampled from via
+    // resolve) the COMMON state; NON_PIXEL_SHADER_RESOURCE is invalid for
+    // MSAA textures and CreateCommittedResource fails with E_INVALIDARG.
+    const uint32_t quarterState = (quarterSamples > 1u) ? kD3D12ResourceStateCommon
+                                                        : kD3D12ResourceStateNonPixelSRV;
+    // Multisampled resources MUST carry ALLOW_RENDER_TARGET/ALLOW_DEPTH_STENCIL
+    // (debug layer rejects creation otherwise, even for copy/SRV-only use).
+    const uint32_t quarterColorFlags = (quarterSamples > 1u) ? kD3D12ResourceFlagAllowRenderTarget : kD3D12ResourceFlagNone;
+    const uint32_t quarterDepthFlags = (quarterSamples > 1u) ? kD3D12ResourceFlagAllowDepthStencil : kD3D12ResourceFlagNone;
+    std::vector<Dx12PlacedPlanItem> plan;
+    plan.reserve(11);
+    auto add = [&](DX12TextureResource* target, uint32_t w, uint32_t h, uint32_t fmt,
+                   uint32_t samples, uint32_t flags, uint32_t state, bool isRtDs) {
+        Dx12PlacedPlanItem item{};
+        item.target = target;
+        item.width = w;
+        item.height = h;
+        item.format = fmt;
+        item.samples = samples;
+        item.flags = flags;
+        item.initialState = state;
+        item.isRtDs = isRtDs;
+        plan.push_back(item);
+    };
+    // Auxiliary output storage color/depth omitted (Item M-06); direct
+    // ping-pong to history saves ~95 MiB at 4K.
+    add(&m_dx12Resources.quarterColor, dims.quarterWidth, dims.quarterHeight,
+        kDxgiFormatR16G16B16A16Float, quarterSamples, quarterColorFlags, quarterState, quarterSamples > 1u);
+    add(&m_dx12Resources.quarterDepth, dims.quarterWidth, dims.quarterHeight,
+        kDxgiFormatR32Float, quarterSamples, quarterDepthFlags, quarterState, quarterSamples > 1u);
+    add(&m_dx12Resources.velocity, dims.quarterWidth, dims.quarterHeight,
+        kDxgiFormatR16G16Float, 1, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV, false);
+    // DX12 history ping-pong is R11G11B10_FLOAT (32 bpp): halves history
+    // bandwidth vs RGBA16F on bandwidth-starved iGPUs; alpha is unused
+    // (shader writes 1.0) and exponent range matches FP16. The temporal
+    // direct-out variant / graphics blit handle format conversion to the
+    // RGBA16F game output; the copy path requires exact format match.
+    add(&m_dx12Resources.historyColor[0], dims.fullWidth, dims.fullHeight,
+        kDxgiFormatR11G11B10Float, 1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateNonPixelSRV, false);
+    add(&m_dx12Resources.historyColor[1], dims.fullWidth, dims.fullHeight,
+        kDxgiFormatR11G11B10Float, 1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateUAV, false);
+    add(&m_dx12Resources.historyDepth[0], dims.fullWidth, dims.fullHeight,
+        kDxgiFormatR32Float, 1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateNonPixelSRV, false);
+    add(&m_dx12Resources.historyDepth[1], dims.fullWidth, dims.fullHeight,
+        kDxgiFormatR32Float, 1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateUAV, false);
+    add(&m_dx12Resources.dummyFloat, 1, 1,
+        kDxgiFormatR32Float, 1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateNonPixelSRV, false);
+    add(&m_dx12Resources.dummyFloat2, 1, 1,
+        kDxgiFormatR16G16Float, 1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateNonPixelSRV, false);
+    return plan;
+}
 #endif // defined(_WIN32)
 
 bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
@@ -1125,48 +1181,17 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
         return true;
     };
 
-    const uint32_t quarterSamples = (dims.msaaSamples == 1u) ? 1u : 2u;
-    // Multisampled resources may only be created in (and sampled from via
-    // resolve) the COMMON state; NON_PIXEL_SHADER_RESOURCE is invalid for
-    // MSAA textures and CreateCommittedResource fails with E_INVALIDARG.
-    const uint32_t quarterState = (quarterSamples > 1u) ? kD3D12ResourceStateCommon
-                                                        : kD3D12ResourceStateNonPixelSRV;
-    // Multisampled resources MUST carry ALLOW_RENDER_TARGET/ALLOW_DEPTH_STENCIL
-    // (debug layer rejects creation otherwise, even for copy/SRV-only use).
-    const uint32_t quarterColorFlags = (quarterSamples > 1u) ? kD3D12ResourceFlagAllowRenderTarget : kD3D12ResourceFlagNone;
-    const uint32_t quarterDepthFlags = (quarterSamples > 1u) ? kD3D12ResourceFlagAllowDepthStencil : kD3D12ResourceFlagNone;
-    if (!createTex(dims.quarterWidth, dims.quarterHeight, kDxgiFormatR16G16B16A16Float,
-                   quarterSamples, quarterColorFlags, quarterState,
-                   m_dx12Resources.quarterColor) ||
-        !createTex(dims.quarterWidth, dims.quarterHeight, kDxgiFormatR32Float,
-                   quarterSamples, quarterDepthFlags, quarterState,
-                   m_dx12Resources.quarterDepth) ||
-        !createTex(dims.quarterWidth, dims.quarterHeight, kDxgiFormatR16G16Float,
-                   1, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV,
-                   m_dx12Resources.velocity) ||
-        // DX12 history ping-pong is R11G11B10_FLOAT (32 bpp): halves history
-        // bandwidth vs RGBA16F on bandwidth-starved iGPUs; alpha is unused
-        // (shader writes 1.0) and exponent range matches FP16. The temporal
-        // direct-out variant / graphics blit handle format conversion to the
-        // RGBA16F game output; the copy path requires exact format match.
-        !createTex(dims.fullWidth, dims.fullHeight, kDxgiFormatR11G11B10Float,
-                   1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateNonPixelSRV,
-                   m_dx12Resources.historyColor[0]) ||
-        !createTex(dims.fullWidth, dims.fullHeight, kDxgiFormatR11G11B10Float,
-                   1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateUAV,
-                   m_dx12Resources.historyColor[1]) ||
-        !createTex(dims.fullWidth, dims.fullHeight, kDxgiFormatR32Float,
-                   1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateNonPixelSRV,
-                   m_dx12Resources.historyDepth[0]) ||
-        !createTex(dims.fullWidth, dims.fullHeight, kDxgiFormatR32Float,
-                   1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateUAV,
-                   m_dx12Resources.historyDepth[1]) ||
-        !createTex(1, 1, kDxgiFormatR32Float,
-                   1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateNonPixelSRV,
-                   m_dx12Resources.dummyFloat) ||
-        !createTex(1, 1, kDxgiFormatR16G16Float,
-                   1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateNonPixelSRV,
-                   m_dx12Resources.dummyFloat2)) {
+    // Single resource table drives creation (step 2; the placed-heap pool in
+    // step 4 consumes the same plan). Order and failure semantics unchanged.
+    const std::vector<Dx12PlacedPlanItem> poolPlan = BuildDx12PoolPlan(dims);
+    bool poolOk = true;
+    for (const auto& item : poolPlan) {
+        if (!createTex(item.width, item.height, item.format, item.samples, item.flags, item.initialState, *item.target)) {
+            poolOk = false;
+            break;
+        }
+    }
+    if (!poolOk) {
         // Item M-06: Auxiliary output storage color and depth omitted; direct ping-pong to history saves ~95 MiB at 4K.
         CBR_LOG_ERROR("CreateDX12Resources: failed to allocate one or more D3D12 textures.");
         publishLock.unlock(); // DestroyDX12Resources re-acquires m_mutex to publish
