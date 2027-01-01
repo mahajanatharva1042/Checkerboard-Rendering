@@ -971,10 +971,60 @@ uint32_t RenderTargetManager::GetVulkanImageLayout(void* vkImage) const {
     return 0;
 }
 
+#if defined(_WIN32)
+// One-time DX12 capability probe (CheckFeatureSupport = device vmt[13]).
+// Minimal ABI structs verified field-for-field against <d3d12.h>:
+//   D3D12_FEATURE_ARCHITECTURE (id 1): {NodeIndex, TileBasedRenderer, UMA, CacheCoherentUMA} = 16 B
+//   D3D12_FEATURE_D3D12_OPTIONS (id 0): 15 x 4-byte fields = 60 B, ResourceHeapTier is field [14] (offset 56)
+//   D3D12_FEATURE_D3D12_OPTIONS4 (id 23): {MSAA64KBAlignedTextureSupported, tier, Native16BitShaderOpsSupported} = 12 B
+static DX12GpuProfile QueryDX12GpuProfile(void* d3d12Device) {
+    DX12GpuProfile prof{};
+    if (!d3d12Device) return prof;
+    void** devVmt = *reinterpret_cast<void***>(d3d12Device);
+    if (!devVmt || !devVmt[13]) return prof;
+    typedef long (__stdcall *PFN_CheckFeatureSupport)(void*, uint32_t, void*, uint32_t);
+    auto pfnCheck = reinterpret_cast<PFN_CheckFeatureSupport>(devVmt[13]);
+    {
+        struct Arch { uint32_t nodeIndex; uint32_t tileBased; uint32_t uma; uint32_t cacheCoherentUma; };
+        static_assert(sizeof(Arch) == 16, "D3D12_FEATURE_DATA_ARCHITECTURE size mismatch");
+        Arch arch{};
+        if (pfnCheck(d3d12Device, 1u /* D3D12_FEATURE_ARCHITECTURE */, &arch, static_cast<uint32_t>(sizeof(arch))) >= 0) {
+            prof.isUma = arch.uma != 0u;
+            prof.cacheCoherentUma = arch.cacheCoherentUma != 0u;
+        }
+    }
+    {
+        uint32_t options60[15]{};
+        static_assert(sizeof(options60) == 60, "D3D12_FEATURE_DATA_D3D12_OPTIONS size mismatch");
+        if (pfnCheck(d3d12Device, 0u /* D3D12_FEATURE_D3D12_OPTIONS */, options60, static_cast<uint32_t>(sizeof(options60))) >= 0) {
+            prof.resourceHeapTier = options60[14];
+        }
+    }
+    {
+        struct Options4 { uint32_t msaa64Kb; uint32_t sharedTier; uint32_t native16; };
+        static_assert(sizeof(Options4) == 12, "D3D12_FEATURE_DATA_D3D12_OPTIONS4 size mismatch");
+        Options4 opts4{};
+        if (pfnCheck(d3d12Device, 23u /* D3D12_FEATURE_D3D12_OPTIONS4 */, &opts4, static_cast<uint32_t>(sizeof(opts4))) >= 0) {
+            prof.msaa64KbAligned = opts4.msaa64Kb != 0u;
+            prof.nativeFp16 = opts4.native16 != 0u;
+        }
+    }
+    prof.probed = true;
+    return prof;
+}
+#endif // defined(_WIN32)
+
 bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
     if (!d3d12Device) {
         return false;
     }
+#if defined(_WIN32)
+    m_dx12GpuProfile = QueryDX12GpuProfile(d3d12Device);
+    CBR_LOG_INFO("DX12 GPU profile: UMA=%d cacheCoherentUMA=%d nativeFp16=%d msaa64Kb=%d heapTier=%u",
+                 m_dx12GpuProfile.isUma ? 1 : 0, m_dx12GpuProfile.cacheCoherentUma ? 1 : 0,
+                 m_dx12GpuProfile.nativeFp16 ? 1 : 0, m_dx12GpuProfile.msaa64KbAligned ? 1 : 0,
+                 m_dx12GpuProfile.resourceHeapTier);
+#endif
     // Defect #72 (DX12 mirror): refuse stale/default/zero extents before
     // destroying anything or touching the device (fail-open).
     if (!m_initialized.load(std::memory_order_acquire)) {

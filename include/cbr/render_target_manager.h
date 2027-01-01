@@ -77,10 +77,25 @@ struct DX12ResourceMeta {
     uint32_t samples{ 1 };
     uint32_t flags{ 0 };  // D3D12_RESOURCE_FLAGS
     // Monotonic birth stamp assigned when recorded (RTM epoch counter).
+    // (see DX12ResourceMeta::birthEpoch)
     // Release-path conditional erase uses it to defeat address-reuse ABA:
     // a recycled allocation at the same address always carries a strictly
     // greater epoch than any release that predates its allocation.
     uint64_t birthEpoch{ 0 };
+};
+
+// DX12 GPU capability profile, probed once per device at first
+// CreateDX12Resources (see QueryDX12GpuProfile in the .cpp). Drives pool
+// heap flags (resourceHeapTier), UMA-adaptive defaults (isUma), and shader
+// variant selection (nativeFp16). Plain data: written once under the device
+// capture init lock before InitializeDX12 runs, read-only afterwards.
+struct DX12GpuProfile {
+    bool     isUma{ false };              // shared systemmemory (Vega APU) vs discrete (GTX)
+    bool     cacheCoherentUma{ false };
+    bool     nativeFp16{ false };         // SM6.2 native fp16 ops supported
+    bool     msaa64KbAligned{ false };
+    uint32_t resourceHeapTier{ 1 };       // 1 = split RT/non-RT heaps, 2 = unified
+    bool     probed{ false };
 };
 
 // Game-owned attachments captured by the DX12 RTV/DSV creation hooks.
@@ -192,6 +207,7 @@ public:
     }
     [[nodiscard]] DX12RenderTargetSet& GetDX12ResourcesMutable() { return m_dx12Resources; }
     [[nodiscard]] bool AreDX12ResourcesCreated() const { return m_dx12ResourcesCreated.load(); }
+    [[nodiscard]] DX12GpuProfile GetDX12GpuProfile() const { return m_dx12GpuProfile; }
     void SetDX12ResourceState(void* d3d12Resource, uint32_t newState);
     [[nodiscard]] uint32_t GetDX12ResourceState(void* d3d12Resource) const;
 
@@ -332,6 +348,7 @@ private:
     mutable std::shared_mutex m_dx12MetaMutex;
     std::unordered_map<void*, DX12ResourceMeta> m_dx12ResourceMeta;
     std::atomic<uint64_t>     m_dx12ResourceBirthEpoch{ 0 };
+    DX12GpuProfile            m_dx12GpuProfile{};
     mutable std::shared_mutex m_dx12CapturedMutex;
     DX12CapturedAttachments   m_dx12Captured{};
     std::atomic<uint32_t>     m_historyPingPong{ 0 };
