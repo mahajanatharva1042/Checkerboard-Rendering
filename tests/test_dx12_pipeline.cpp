@@ -1549,15 +1549,15 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
     paramsA[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     paramsA[1].DescriptorTable = { 1, &srvRange };
     paramsA[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    paramsA[2].Descriptor = { 0, 0 };
+    paramsA[2].Descriptor = { 1, 0 }; // b1: root constants occupy b0 (overlap rejected at serialize)
     paramsA[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-    paramsA[3].Descriptor = { 0, 0 };
+    paramsA[3].Descriptor = { 1, 0 }; // t1: table above covers t0
     paramsA[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-    paramsA[4].Descriptor = { 0, 0 };
+    paramsA[4].Descriptor = { 1, 0 }; // u1
     auto sigA = makeSig("A", paramsA);
     std::vector<D3D12_ROOT_PARAMETER> paramsB(3);
     paramsB[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    paramsB[0].Descriptor = { 0, 0 };
+    paramsB[0].Descriptor = { 1, 0 }; // b1 (constants at param1 occupy b0)
     paramsB[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     paramsB[1].Constants = { 0, 0, 2 };
     paramsB[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
