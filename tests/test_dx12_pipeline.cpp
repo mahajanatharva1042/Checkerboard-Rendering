@@ -1720,7 +1720,11 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
             fx.ExecuteAndWait(); // fresh list
             fx.ClearValidationMessages();
             ID3D12GraphicsCommandList* list2 = fx.cmdList.Get();
-            CHECK(SUCCEEDED(list2->Reset(fx.alloc.Get(), gfxPso.Get())), "subtest Reset with initial PSO");
+            // Fresh lists are open (recording): Reset requires a closed list.
+            CHECK(SUCCEEDED(list2->Close()), "subtest Close before Reset");
+            const HRESULT hrReset = list2->Reset(fx.alloc.Get(), gfxPso.Get());
+            CHECK(SUCCEEDED(hrReset), "subtest Reset with initial PSO");
+            if (SUCCEEDED(hrReset)) {
             fx.Transition(tex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
             list2->SetPipelineState(nullptr);
             cbr::HookManager::Get().RestoreDX12CmdListState(list2);
@@ -1735,6 +1739,7 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
             list2->DrawInstanced(3, 1, 0, 0);
             fx.ExecuteAndWait();
             fx.CountValidationErrors("hook-reset-pso");
+            } // if (SUCCEEDED(hrReset))
         }
     } else {
         std::printf("  SKIP hook-reset-pso subtest: blit DXIL unavailable\n");
