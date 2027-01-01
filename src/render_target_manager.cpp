@@ -1483,7 +1483,23 @@ bool RenderTargetManager::EraseDX12TrackedState(void* resource) {
 void RenderTargetManager::RecordDX12ResourceMetadata(void* resource, const DX12ResourceMeta& meta) {
     if (!resource) return;
     std::unique_lock<std::shared_mutex> lock(m_dx12MetaMutex);
-    m_dx12ResourceMeta[resource] = meta;
+    DX12ResourceMeta stamped = meta;
+    stamped.birthEpoch = m_dx12ResourceBirthEpoch.fetch_add(1, std::memory_order_acq_rel) + 1u;
+    m_dx12ResourceMeta[resource] = stamped;
+}
+
+bool RenderTargetManager::EraseDX12ResourceWithEpoch(void* resource, uint64_t maxBirthEpochInclusive) {
+    if (!resource) return false;
+    std::unique_lock<std::shared_mutex> lock(m_dx12MetaMutex);
+    auto it = m_dx12ResourceMeta.find(resource);
+    if (it == m_dx12ResourceMeta.end() || it->second.birthEpoch > maxBirthEpochInclusive) {
+        return false; // untracked, or a newer allocation recycled this address
+    }
+    m_dx12ResourceMeta.erase(it);
+    // Meta lock held across the tracker erase so birth (record -> meta lock)
+    // and erase stay atomic w.r.t. each other. Lock order: meta -> tracker.
+    m_dx12StateTracker.Erase(resource);
+    return true;
 }
 
 bool RenderTargetManager::LookupDX12ResourceMetadata(void* resource, DX12ResourceMeta& outMeta) const {

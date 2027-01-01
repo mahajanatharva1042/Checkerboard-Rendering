@@ -1478,10 +1478,9 @@ void TestSwapchainResize(Fixture& fx) {
 // and duplicate capture of one resource does not leak COM references.
 void TestHookedStateTrackingAndRestore(Fixture& fx) {
     std::printf("-- Hooked DX12 state tracking / restore subtest --\n");
-    if (!cbr::HookManager::Get().InstallDX12Hooks()) {
-        std::printf("  SKIP hook tracking subtest: InstallDX12Hooks failed\n");
-        return;
-    }
+    const bool hooksInstalled = cbr::HookManager::Get().InstallDX12Hooks();
+    CHECK(hooksInstalled, "InstallDX12Hooks must succeed on this runner (coverage must not silently skip)");
+    if (!hooksInstalled) return;
     // Small dims so a 64x64 2xMSAA texture qualifies as a capture candidate.
     cbr::RenderTargetManager::Get().Initialize(128, 128);
 
@@ -1605,6 +1604,54 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
     cbr::HookManager::Get().RestoreDX12CmdListState(list);
     fx.CountValidationErrors("hook-restore-order");
 
+    // Dispatch proof: track a dispatch-valid temporal state (sigT + heaps +
+    // tables + CBV + constants via the detours), restore it, then really
+    // Dispatch(1,1,1) — restored bindings must be valid at execution time.
+    {
+        auto sigT = fx.CreateRootSignature(7);
+        const std::vector<uint8_t> dxilT = LoadShaderDxil("cbr_temporal_1x.dxil");
+        if (sigT && !dxilT.empty()) {
+            auto psoT = fx.CreateCso(sigT.Get(), dxilT);
+            auto dCol = fx.CreateTex(64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            auto dDep = fx.CreateTex(64, 64, DXGI_FORMAT_R32_FLOAT, 1, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            auto dVel = fx.CreateTex(64, 64, DXGI_FORMAT_R16G16_FLOAT, 1, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            auto dOut = fx.CreateTex(64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            auto dOutD = fx.CreateTex(64, 64, DXGI_FORMAT_R32_FLOAT, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (psoT && dCol && dDep && dVel && dOut && dOutD) {
+                fx.CreateSrv(dCol.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D, 0);
+                fx.CreateSrv(dDep.Get(), DXGI_FORMAT_R32_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D, 1);
+                fx.CreateSrv(dCol.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D, 2);
+                fx.CreateSrv(dDep.Get(), DXGI_FORMAT_R32_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D, 3);
+                fx.CreateSrv(dVel.Get(), DXGI_FORMAT_R16G16_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D, 4);
+                fx.CreateSrv(dDep.Get(), DXGI_FORMAT_R32_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D, 5);
+                fx.CreateSrv(dDep.Get(), DXGI_FORMAT_R32_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D, 6);
+                fx.CreateUav(dOut.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, 16);
+                fx.CreateUav(dOutD.Get(), DXGI_FORMAT_R32_FLOAT, 17);
+                void* cbvMappedT = nullptr;
+                uint64_t cbvVaT = 0;
+                auto cbvResT = fx.CreateCameraCbv(&cbvMappedT, &cbvVaT);
+                (void)cbvResT;
+                fx.ExecuteAndWait(); // fresh list
+                fx.ClearValidationMessages();
+                ID3D12GraphicsCommandList* list3 = fx.cmdList.Get();
+                ID3D12DescriptorHeap* heapsT[] = { fx.srvHeap.Get(), fx.samplerHeap.Get() };
+                list3->SetDescriptorHeaps(2, heapsT);
+                list3->SetComputeRootSignature(sigT.Get());
+                const PushConstants pushT = MakePush(0, 64, 64, 0);
+                list3->SetComputeRoot32BitConstants(0, static_cast<uint32_t>(sizeof(pushT) / 4u), &pushT, 0);
+                list3->SetComputeRootDescriptorTable(1, fx.SrvGpuAt(0));
+                list3->SetComputeRootDescriptorTable(2, fx.SrvGpuAt(16));
+                list3->SetComputeRootDescriptorTable(3, fx.samplerHeap->GetGPUDescriptorHandleForHeapStart());
+                if (cbvVaT) list3->SetComputeRootConstantBufferView(4, cbvVaT);
+                cbr::HookManager::Get().RestoreDX12CmdListState(list3);
+                list3->SetPipelineState(psoT.Get());
+                list3->Dispatch(1, 1, 1);
+                fx.ExecuteAndWait();
+                fx.CountValidationErrors("hook-restore-dispatch");
+            }
+        }
+    }
+
     // (c): Reset(alloc, initialPSO) must survive a restore (before the fix
     // the tracked PSO was null and the draw validated with no PSO bound).
     const std::vector<uint8_t> blitVs = LoadShaderDxil("cbr_blit_vs.dxil");
@@ -1665,7 +1712,13 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
         std::printf("  SKIP hook-reset-pso subtest: blit DXIL unavailable\n");
     }
 
-    cbr::HookManager::Get().UninstallDX12Hooks();
+    // Teardown regression: InstallDX12Hooks -> HookManager::Shutdown must
+    // complete (guards the m_lifecycleMutex self-deadlock where Shutdown
+    // holds the lock while UninstallDX12Hooks used to re-acquire it).
+    std::printf("  [hook] exercising InstallDX12Hooks -> HookManager::Shutdown (deadlock regression)...\n");
+    CHECK(cbr::HookManager::Get().InstallDX12Hooks(), "reinstall before shutdown must succeed");
+    cbr::HookManager::Get().Shutdown();
+    std::printf("  [hook] shutdown completed cleanly\n");
 }
 
 } // namespace

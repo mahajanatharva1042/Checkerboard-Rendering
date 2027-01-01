@@ -76,6 +76,11 @@ struct DX12ResourceMeta {
     uint32_t format{ 0 }; // DXGI_FORMAT
     uint32_t samples{ 1 };
     uint32_t flags{ 0 };  // D3D12_RESOURCE_FLAGS
+    // Monotonic birth stamp assigned when recorded (RTM epoch counter).
+    // Release-path conditional erase uses it to defeat address-reuse ABA:
+    // a recycled allocation at the same address always carries a strictly
+    // greater epoch than any release that predates its allocation.
+    uint64_t birthEpoch{ 0 };
 };
 
 // Game-owned attachments captured by the DX12 RTV/DSV creation hooks.
@@ -202,6 +207,15 @@ public:
     void RecordDX12ResourceMetadata(void* resource, const DX12ResourceMeta& meta);
     [[nodiscard]] bool LookupDX12ResourceMetadata(void* resource, DX12ResourceMeta& outMeta) const;
     bool EraseDX12ResourceMetadata(void* resource);
+    // Zero-lock epoch read for the IUnknown::Release ABA guard (one atomic
+    // load on the hot path; no map lookup or lock).
+    [[nodiscard]] uint64_t LoadDX12ResourceBirthEpoch() const {
+        return m_dx12ResourceBirthEpoch.load(std::memory_order_acquire);
+    }
+    // Erases metadata+tracked state for `resource` only if its birth epoch
+    // is <= maxBirthEpochInclusive (i.e. it is not a newer allocation that
+    // recycled this address after the caller's release began).
+    bool EraseDX12ResourceWithEpoch(void* resource, uint64_t maxBirthEpochInclusive);
 
     // Captured quarter-resolution MSAA attachments (hooks_dx12 owns the COM
     // references; see DX12CapturedAttachments). Setters copy pointers/meta.
@@ -317,6 +331,7 @@ private:
     Dx12ResourceStateTracker  m_dx12StateTracker;
     mutable std::shared_mutex m_dx12MetaMutex;
     std::unordered_map<void*, DX12ResourceMeta> m_dx12ResourceMeta;
+    std::atomic<uint64_t>     m_dx12ResourceBirthEpoch{ 0 };
     mutable std::shared_mutex m_dx12CapturedMutex;
     DX12CapturedAttachments   m_dx12Captured{};
     std::atomic<uint32_t>     m_historyPingPong{ 0 };

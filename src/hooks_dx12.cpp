@@ -126,10 +126,6 @@ inline bool TrackDx12State() {
 // Captured game attachments (hooks own the COM references; see
 // DX12CapturedAttachments in render_target_manager.h).
 std::mutex          g_dx12CaptureMutex;
-// Serializes resource metadata "birth" (creation hooks) against the
-// release-path erase so a recycled address cannot have its fresh metadata
-// wiped by a stale release (ABA). Lock order: birth -> RTM meta mutex.
-std::mutex          g_dx12ResourceBirthMutex;
 void*               g_capturedColor{ nullptr };
 DX12ResourceMeta    g_capturedColorMeta{};
 void*               g_capturedDepth{ nullptr };
@@ -251,9 +247,10 @@ inline DX12CmdListSlot* GetOrCreateDX12Slot(void* cmdList) {
             }
         }
         if (cur == cmdList) {
-            g_dx12Slots[idx].lastUseTick.store(
-                g_dx12SlotTick.fetch_add(1, std::memory_order_relaxed) + 1u,
-                std::memory_order_relaxed);
+            // No tick bump on hits: g_dx12SlotTick is a single global atomic
+            // RMW executed by every tracking detour (thousands/frame across
+            // recording threads = cacheline bouncing). LRU order is refreshed
+            // only on allocation/steal via ResetDX12SlotFields.
             return &g_dx12Slots[idx];
         }
     }
@@ -738,18 +735,14 @@ void ClearCapturedAttachments() {
 // Uses try_lock: detours can re-enter while SetCapturedAttachment holds the
 // mutex (its ReleaseCom of the replaced pointer), in which case the pending
 // publish already reflects the new state and clearing is unnecessary.
-inline void OnResourceFullyReleased(void* obj) {
+inline void OnResourceFullyReleased(void* obj, uint64_t epochBefore) {
     if (!obj) return;
-    bool erased = false;
-    {
-        // Serialize against creation hooks recording metadata for a new
-        // resource recycled at this address (ABA): erase and birth-record
-        // are atomic w.r.t. each other under the birth mutex.
-        std::lock_guard<std::mutex> birthLock(g_dx12ResourceBirthMutex);
-        erased = RenderTargetManager::Get().EraseDX12ResourceMetadata(obj);
-        erased = RenderTargetManager::Get().EraseDX12TrackedState(obj) || erased;
+    // ABA-safe conditional erase: a resource recycled at this address after
+    // the caller's release began carries birthEpoch > epochBefore and is
+    // left untouched (see LoadDX12ResourceBirthEpoch in the detour).
+    if (!RenderTargetManager::Get().EraseDX12ResourceWithEpoch(obj, epochBefore)) {
+        return; // untracked object, or recycled address: skip capture locks
     }
-    if (!erased) return; // untracked object (shared CDeviceChild::Release): skip capture locks
     std::unique_lock<std::mutex> lock(g_dx12CaptureMutex, std::try_to_lock);
     if (!lock.owns_lock()) return;
     bool changed = false;
@@ -785,8 +778,10 @@ inline void RestoreDX12GameState(DX12CmdListSlot* slot, void* commandList) {
         snap.numHeaps = slot->lastNumDescriptorHeaps;
         for (uint32_t i = 0; i < snap.numHeaps && i < 8u; ++i) snap.heaps[i] = slot->lastDescriptorHeaps[i];
         snap.hasComputeRootState = slot->hasComputeRootState;
-        for (uint32_t i = 0; i < DX12CmdListSlot::kMaxTrackedComputeRootParams; ++i) {
-            snap.bindings[i] = slot->computeRootBindings[i];
+        if (snap.hasComputeRootState) {
+            for (uint32_t i = 0; i < DX12CmdListSlot::kMaxTrackedComputeRootParams; ++i) {
+                snap.bindings[i] = slot->computeRootBindings[i];
+            }
         }
         snap.hasViewportState = slot->hasViewportState;
         snap.numViewports = slot->lastNumViewports;
@@ -877,10 +872,13 @@ namespace {
 ULONG __stdcall Hooked_IUnknownRelease(void* obj) {
     ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_IUnknownRelease) return 0;
+    // Zero-cost ABA guard: one lock-free epoch load before the release; the
+    // common result != 0 path pays no lock and no map lookup.
+    const uint64_t epochBefore = RenderTargetManager::Get().LoadDX12ResourceBirthEpoch();
     const unsigned long result = g_Original_IUnknownRelease(obj);
     if (result == 0u && obj) {
         try {
-            OnResourceFullyReleased(obj);
+            OnResourceFullyReleased(obj, epochBefore);
         } catch (...) {
         }
     }
@@ -904,11 +902,8 @@ long __stdcall Hooked_D3D12CreateCommittedResource(void* device, const void* pHe
             meta.samples = desc->SampleCount;
             meta.flags = desc->Flags;
             auto& rtm = RenderTargetManager::Get();
-            {
-                std::lock_guard<std::mutex> birthLock(g_dx12ResourceBirthMutex);
-                rtm.RecordDX12ResourceMetadata(*ppvObject, meta);
-                rtm.RecordDX12ResourceCreate(*ppvObject, initialState);
-            }
+            rtm.RecordDX12ResourceMetadata(*ppvObject, meta);
+            rtm.RecordDX12ResourceCreate(*ppvObject, initialState);
         } catch (...) {
         }
     }
@@ -932,11 +927,8 @@ long __stdcall Hooked_D3D12CreatePlacedResource(void* device, void* pHeap, uint6
             meta.samples = desc->SampleCount;
             meta.flags = desc->Flags;
             auto& rtm = RenderTargetManager::Get();
-            {
-                std::lock_guard<std::mutex> birthLock(g_dx12ResourceBirthMutex);
-                rtm.RecordDX12ResourceMetadata(*ppvObject, meta);
-                rtm.RecordDX12ResourceCreate(*ppvObject, initialState);
-            }
+            rtm.RecordDX12ResourceMetadata(*ppvObject, meta);
+            rtm.RecordDX12ResourceCreate(*ppvObject, initialState);
         } catch (...) {
         }
     }
@@ -1162,8 +1154,9 @@ void __stdcall Hooked_D3D12RSSetViewports(void* commandList, unsigned int numVie
     std::memcpy(&firstVp, pViewports, sizeof(firstVp));
     // Track the GAME viewport unconditionally (before any rewrite and even
     // on the FSR2 path / while CBR is toggled off; restored after dispatch).
+    DX12CmdListSlot* slot = nullptr;
     if (TrackDx12State()) {
-        DX12CmdListSlot* slot = GetOrCreateDX12Slot(commandList);
+        slot = GetOrCreateDX12Slot(commandList);
         if (slot) {
             std::lock_guard<std::mutex> lock(slot->heapMutex);
             const uint32_t count = (numViewports > 4u) ? 4u : numViewports;
@@ -1193,7 +1186,6 @@ void __stdcall Hooked_D3D12RSSetViewports(void* commandList, unsigned int numVie
         }
         // H-03: projection-only matrix must not be fed to the shader as ViewProj (see hooks_vulkan.cpp).
 
-        DX12CmdListSlot* slot = GetOrCreateDX12Slot(commandList);
         if (slot) {
             slot->viewportDownscaled.store(true, std::memory_order_release);
         }
@@ -1821,7 +1813,11 @@ void HookManager::RestoreDX12CmdListState(void* commandList) {
 }
 
 void HookManager::UninstallDX12Hooks() {
-    std::lock_guard<std::mutex> lifecycleLock(m_lifecycleMutex); // serialize vs InstallDX12Hooks
+    // NOTE: no m_lifecycleMutex here — the sole production caller,
+    // HookManager::Shutdown() (hooks.cpp), already holds it for the whole
+    // teardown sequence. Locking it again would self-deadlock (the mutex is
+    // non-recursive). Mirrors UninstallVulkanHooks. Direct test callers are
+    // single-threaded. InstallDX12Hooks still locks it internally.
     // P0-6: disable first, drain in-flight detours, only then remove
     // trampolines and null originals. On timeout, leave disabled
     // trampolines intact (retryable) instead of freeing under live threads.
