@@ -167,21 +167,30 @@ jobs:
         run: cmake -S . -B build -A x64 -DCBR_REQUIRE_SHADERS=ON
       - name: Build (Release, MSVC hardening flags)
         run: cmake --build build --config Release
-      - name: Build & run DX12 WARP pipeline test (0 validation errors required)
+      - name: Build DX12 WARP pipeline test
         shell: pwsh
         run: |
           cmake -S . -B build-dxtest -A x64 -DCBR_BUILD_TESTS=ON -DCBR_REQUIRE_SHADERS=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-dxtest --config Release --target cbr_tests cbr_engine_tests cbr_dx12_warp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "build-dxtest/bin/Release/cbr_tests.exe"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "build-dxtest/bin/Release/cbr_engine_tests.exe"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "build-dxtest/bin/Release/cbr_engine_tests.exe" dx12
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "build-dxtest/bin/Release/cbr_dx12_warp.exe"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run DX12 WARP pipeline test (0 validation errors required)
+        shell: pwsh
+        run: |
+          function Run-Test($exe, $arg) {
+            if ($arg) { $out = & $exe $arg 2>&1 } else { $out = & $exe 2>&1 }
+            $rc = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            $out | Select-String "FAIL" | Select-Object -First 20 | ForEach-Object { Write-Host "::error::$($_.Line.Trim())" }
+            if ($rc -ne 0) { Write-Host "::error::Test failed: $exe $arg exit=$rc"; $script:failed = $true }
+          }
+          $failed = $false
+          Run-Test "build-dxtest/bin/Release/cbr_tests.exe" ""
+          Run-Test "build-dxtest/bin/Release/cbr_engine_tests.exe" ""
+          Run-Test "build-dxtest/bin/Release/cbr_engine_tests.exe" "dx12"
+          Run-Test "build-dxtest/bin/Release/cbr_dx12_warp.exe" ""
+          if ($failed) { exit 1 }
       - name: Sign release binary (optional, secret-gated)
         if: env.HAS_CODESIGN_CERT == 'true'
         shell: pwsh
