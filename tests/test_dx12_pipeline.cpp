@@ -1680,11 +1680,14 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
     const std::vector<uint8_t> blitPs = LoadShaderDxil("cbr_blit_ps.dxil");
     if (!blitVs.empty() && !blitPs.empty()) {
         D3D12_DESCRIPTOR_RANGE blitSrvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
-        D3D12_ROOT_PARAMETER blitParams[1]{};
+        D3D12_DESCRIPTOR_RANGE blitSampRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
+        D3D12_ROOT_PARAMETER blitParams[2]{};
         blitParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         blitParams[0].DescriptorTable = { 1, &blitSrvRange };
+        blitParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        blitParams[1].DescriptorTable = { 1, &blitSampRange }; // PS samples s0: required by PSO validation
         D3D12_ROOT_SIGNATURE_DESC blitDesc{};
-        blitDesc.NumParameters = 1;
+        blitDesc.NumParameters = 2;
         blitDesc.pParameters = blitParams;
         ComPtr<ID3DBlob> blitBlob;
         ComPtr<ID3DBlob> blitErr;
@@ -1722,8 +1725,10 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
             list2->SetPipelineState(nullptr);
             cbr::HookManager::Get().RestoreDX12CmdListState(list2);
             list2->SetGraphicsRootSignature(gfxSig.Get());
-            list2->SetDescriptorHeaps(1, heaps);
+            ID3D12DescriptorHeap* heaps2[] = { fx.srvHeap.Get(), fx.samplerHeap.Get() };
+            list2->SetDescriptorHeaps(2, heaps2);
             list2->SetGraphicsRootDescriptorTable(0, { srvGpu });
+            list2->SetGraphicsRootDescriptorTable(1, fx.samplerHeap->GetGPUDescriptorHandleForHeapStart());
             D3D12_CPU_DESCRIPTOR_HANDLE rtvHandles[] = { rtv0 };
             list2->OMSetRenderTargets(1, rtvHandles, FALSE, nullptr);
             list2->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

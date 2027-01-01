@@ -236,6 +236,8 @@ constexpr uint32_t kD3D12HeapTypeDefault            = 1;
 constexpr uint32_t kD3D12ResourceDimensionTexture2D = 3;
 constexpr uint32_t kD3D12TextureLayoutUnknown       = 0;
 constexpr uint32_t kD3D12ResourceFlagNone           = 0x0;
+constexpr uint32_t kD3D12ResourceFlagAllowRenderTarget = 0x1;
+constexpr uint32_t kD3D12ResourceFlagAllowDepthStencil = 0x2;
 constexpr uint32_t kD3D12ResourceFlagAllowUAV       = 0x4;
 constexpr uint32_t kD3D12ResourceStateCommon        = 0x0;
 constexpr uint32_t kD3D12ResourceStateNonPixelSRV   = 0x40;
@@ -1078,11 +1080,15 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
     // MSAA textures and CreateCommittedResource fails with E_INVALIDARG.
     const uint32_t quarterState = (quarterSamples > 1u) ? kD3D12ResourceStateCommon
                                                         : kD3D12ResourceStateNonPixelSRV;
+    // Multisampled resources MUST carry ALLOW_RENDER_TARGET/ALLOW_DEPTH_STENCIL
+    // (debug layer rejects creation otherwise, even for copy/SRV-only use).
+    const uint32_t quarterColorFlags = (quarterSamples > 1u) ? kD3D12ResourceFlagAllowRenderTarget : kD3D12ResourceFlagNone;
+    const uint32_t quarterDepthFlags = (quarterSamples > 1u) ? kD3D12ResourceFlagAllowDepthStencil : kD3D12ResourceFlagNone;
     if (!createTex(dims.quarterWidth, dims.quarterHeight, kDxgiFormatR16G16B16A16Float,
-                   quarterSamples, kD3D12ResourceFlagNone, quarterState,
+                   quarterSamples, quarterColorFlags, quarterState,
                    m_dx12Resources.quarterColor) ||
         !createTex(dims.quarterWidth, dims.quarterHeight, kDxgiFormatR32Float,
-                   quarterSamples, kD3D12ResourceFlagNone, quarterState,
+                   quarterSamples, quarterDepthFlags, quarterState,
                    m_dx12Resources.quarterDepth) ||
         !createTex(dims.quarterWidth, dims.quarterHeight, kDxgiFormatR16G16Float,
                    1, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV,
