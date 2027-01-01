@@ -1559,6 +1559,7 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
     }
 
     ComPtr<ID3D12Resource> dummyBuf;
+    ComPtr<ID3D12Resource> dummyUavBuf;
     {
         D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                                     D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
@@ -1574,15 +1575,22 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
         CHECK(SUCCEEDED(fx.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                                                            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&dummyBuf))),
               "subtest dummy buffer");
+        // Root UAV views require UNORDERED_ACCESS state (debug layer errors
+        // at execute otherwise); CBV/SRV views use the COMMON buffer above.
+        CHECK(SUCCEEDED(fx.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&dummyUavBuf))),
+              "subtest dummy UAV buffer");
     }
-    if (!dummyBuf) {
+    if (!dummyBuf || !dummyUavBuf) {
         cbr::HookManager::Get().UninstallDX12Hooks();
         return;
     }
     const uint64_t bufVa = dummyBuf->GetGPUVirtualAddress();
+    const uint64_t uavVa = dummyUavBuf->GetGPUVirtualAddress();
     const uint64_t srvGpu = fx.srvHeap->GetGPUDescriptorHandleForHeapStart().ptr;
     ID3D12DescriptorHeap* heaps[] = { fx.srvHeap.Get() };
 
+    std::printf("  [hook] (a/b) root-sig switch + restore order...\n");
     // (a)+(b): track A bindings, switch to B (must clear tracked bindings),
     // track B bindings, restore -> signature-before-bindings replay, 0 errors.
     fx.ExecuteAndWait(); // fresh list
@@ -1596,18 +1604,20 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
     list->SetComputeRoot32BitConstants(0, 4, valsA, 0);
     list->SetComputeRoot32BitConstant(0, 0xABu, 2);
     list->SetComputeRootShaderResourceView(3, bufVa);
-    list->SetComputeRootUnorderedAccessView(4, bufVa);
+    list->SetComputeRootUnorderedAccessView(4, uavVa);
     list->SetComputeRootSignature(sigB.Get());
     list->SetComputeRootConstantBufferView(0, bufVa);
     const uint32_t valsB[2] = { 7, 8 };
     list->SetComputeRoot32BitConstants(1, 2, valsB, 0);
     cbr::HookManager::Get().RestoreDX12CmdListState(list);
+    fx.ExecuteAndWait(); // flush so execute-time validation lands in this stage
     fx.CountValidationErrors("hook-restore-order");
 
     // Dispatch proof: track a dispatch-valid temporal state (sigT + heaps +
     // tables + CBV + constants via the detours), restore it, then really
     // Dispatch(1,1,1) — restored bindings must be valid at execution time.
     {
+        std::printf("  [hook] dispatch proof on restored temporal state...\n");
         auto sigT = fx.CreateRootSignature(7);
         const std::vector<uint8_t> dxilT = LoadShaderDxil("cbr_temporal_1x.dxil");
         if (sigT && !dxilT.empty()) {
@@ -1652,6 +1662,7 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
         }
     }
 
+    std::printf("  [hook] (c) Reset initial-PSO survival...\n");
     // (c): Reset(alloc, initialPSO) must survive a restore (before the fix
     // the tracked PSO was null and the draw validated with no PSO bound).
     const std::vector<uint8_t> blitVs = LoadShaderDxil("cbr_blit_vs.dxil");
