@@ -36,17 +36,13 @@
 #include "cbr/reconstruction_pass.h"
 #include "cbr/render_target_manager.h"
 
-// P1-02: fake hook installers (production hook TUs are not linked; the
-// production dispatch paths under test are ReconstructionPass/RTM-driven).
+// Vulkan hook installers stay faked (hooks_vulkan.cpp is not linked); the
+// DX12/FSR2 hook TUs ARE linked so the state-tracking/restore subtest at the
+// end of this file drives the real detours.
 namespace cbr {
 bool HookManager::InstallVulkanHooks() { return false; }
-bool HookManager::InstallDX12Hooks() { return false; }
 void HookManager::UninstallVulkanHooks() {}
-void HookManager::UninstallDX12Hooks() {}
 bool LookupTrackedVulkanImageMetadata(const void*, uint32_t&, uint32_t&, uint32_t&) { return false; }
-void RestoreDX12GameCommandListState(void*) {}
-bool InstallFsr2Hooks() { return false; }
-void RemoveFsr2Hooks() {}
 } // namespace cbr
 
 using Microsoft::WRL::ComPtr;
@@ -1476,6 +1472,202 @@ void TestSwapchainResize(Fixture& fx) {
     fx.CountValidationErrors("swapchain-resize");
 }
 
+// Drives the REAL hooks_dx12 detours (linked into this binary): root-signature
+// switch clears stale bindings, restore replays signature-before-bindings
+// with zero debug-layer errors, Reset(alloc, initialPSO) survives restore,
+// and duplicate capture of one resource does not leak COM references.
+void TestHookedStateTrackingAndRestore(Fixture& fx) {
+    std::printf("-- Hooked DX12 state tracking / restore subtest --\n");
+    if (!cbr::HookManager::Get().InstallDX12Hooks()) {
+        std::printf("  SKIP hook tracking subtest: InstallDX12Hooks failed\n");
+        return;
+    }
+    // Small dims so a 64x64 2xMSAA texture qualifies as a capture candidate.
+    cbr::RenderTargetManager::Get().Initialize(128, 128);
+
+    ComPtr<ID3D12DescriptorHeap> rtvHeap;
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC h{};
+        h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        h.NumDescriptors = 4;
+        h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        CHECK(SUCCEEDED(fx.device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&rtvHeap))), "subtest RTV heap");
+    }
+    auto tex = fx.CreateTex(64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT, 2,
+                            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+    CHECK(tex != nullptr, "subtest MSAA capture tex");
+    if (!tex || !rtvHeap) {
+        cbr::HookManager::Get().UninstallDX12Hooks();
+        return;
+    }
+    const uint32_t rtvInc = fx.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    auto rtv0 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    auto rtv1 = rtv0;
+    rtv1.ptr += rtvInc;
+    auto refCountOf = [](ID3D12Resource* r) -> ULONG {
+        const ULONG afterAdd = r->AddRef();
+        r->Release();
+        return afterAdd - 1u;
+    };
+    fx.device->CreateRenderTargetView(tex.Get(), nullptr, rtv0);
+    const ULONG afterFirst = refCountOf(tex.Get());
+    fx.device->CreateRenderTargetView(tex.Get(), nullptr, rtv1);
+    const ULONG afterSecond = refCountOf(tex.Get());
+    CHECK(afterFirst == 2u, "capture must hold exactly one extra ref (got %lu)", static_cast<unsigned long>(afterFirst));
+    CHECK(afterSecond == afterFirst, "duplicate capture leaked a COM ref (%lu -> %lu)",
+          static_cast<unsigned long>(afterFirst), static_cast<unsigned long>(afterSecond));
+    fx.CountValidationErrors("hook-capture-refcount");
+
+    // Root signatures: A = [Constants4, SrvTable, CBV, SRV, UAV],
+    // B = [CBV, Constants2, SrvTable] (param kinds deliberately differ).
+    auto makeSig = [&](const std::vector<D3D12_ROOT_PARAMETER>& params) -> ComPtr<ID3D12RootSignature> {
+        D3D12_ROOT_SIGNATURE_DESC desc{};
+        desc.NumParameters = static_cast<UINT>(params.size());
+        desc.pParameters = params.data();
+        desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+        ComPtr<ID3DBlob> blob;
+        ComPtr<ID3DBlob> err;
+        if (FAILED(::D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err))) return nullptr;
+        ComPtr<ID3D12RootSignature> sig;
+        if (FAILED(fx.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&sig)))) return nullptr;
+        return sig;
+    };
+    D3D12_DESCRIPTOR_RANGE srvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
+    std::vector<D3D12_ROOT_PARAMETER> paramsA(5);
+    paramsA[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    paramsA[0].Constants = { 0, 0, 4 };
+    paramsA[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    paramsA[1].DescriptorTable = { 1, &srvRange };
+    paramsA[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    paramsA[2].Descriptor = { 0, 0 };
+    paramsA[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    paramsA[3].Descriptor = { 0, 0 };
+    paramsA[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    paramsA[4].Descriptor = { 0, 0 };
+    auto sigA = makeSig(paramsA);
+    std::vector<D3D12_ROOT_PARAMETER> paramsB(3);
+    paramsB[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    paramsB[0].Descriptor = { 0, 0 };
+    paramsB[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    paramsB[1].Constants = { 0, 0, 2 };
+    paramsB[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    paramsB[2].DescriptorTable = { 1, &srvRange };
+    auto sigB = makeSig(paramsB);
+    CHECK(sigA && sigB, "subtest root signatures");
+    if (!sigA || !sigB) {
+        cbr::HookManager::Get().UninstallDX12Hooks();
+        return;
+    }
+
+    ComPtr<ID3D12Resource> dummyBuf;
+    {
+        D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                    D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = 256;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        CHECK(SUCCEEDED(fx.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                           D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&dummyBuf))),
+              "subtest dummy buffer");
+    }
+    if (!dummyBuf) {
+        cbr::HookManager::Get().UninstallDX12Hooks();
+        return;
+    }
+    const uint64_t bufVa = dummyBuf->GetGPUVirtualAddress();
+    const uint64_t srvGpu = fx.srvHeap->GetGPUDescriptorHandleForHeapStart().ptr;
+    ID3D12DescriptorHeap* heaps[] = { fx.srvHeap.Get() };
+
+    // (a)+(b): track A bindings, switch to B (must clear tracked bindings),
+    // track B bindings, restore -> signature-before-bindings replay, 0 errors.
+    fx.ExecuteAndWait(); // fresh list
+    fx.ClearValidationMessages();
+    ID3D12GraphicsCommandList* list = fx.cmdList.Get();
+    list->SetDescriptorHeaps(1, heaps);
+    list->SetComputeRootSignature(sigA.Get());
+    list->SetComputeRootDescriptorTable(1, { srvGpu });
+    list->SetComputeRootConstantBufferView(2, bufVa);
+    const uint32_t valsA[4] = { 1, 2, 3, 4 };
+    list->SetComputeRoot32BitConstants(0, 4, valsA, 0);
+    list->SetComputeRoot32BitConstant(0, 0xABu, 2);
+    list->SetComputeRootShaderResourceView(3, bufVa);
+    list->SetComputeRootUnorderedAccessView(4, bufVa);
+    list->SetComputeRootSignature(sigB.Get());
+    list->SetComputeRootConstantBufferView(0, bufVa);
+    const uint32_t valsB[2] = { 7, 8 };
+    list->SetComputeRoot32BitConstants(1, 2, valsB, 0);
+    cbr::HookManager::Get().RestoreDX12CmdListState(list);
+    fx.CountValidationErrors("hook-restore-order");
+
+    // (c): Reset(alloc, initialPSO) must survive a restore (before the fix
+    // the tracked PSO was null and the draw validated with no PSO bound).
+    const std::vector<uint8_t> blitVs = LoadShaderDxil("cbr_blit_vs.dxil");
+    const std::vector<uint8_t> blitPs = LoadShaderDxil("cbr_blit_ps.dxil");
+    if (!blitVs.empty() && !blitPs.empty()) {
+        D3D12_DESCRIPTOR_RANGE blitSrvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
+        D3D12_ROOT_PARAMETER blitParams[1]{};
+        blitParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        blitParams[0].DescriptorTable = { 1, &blitSrvRange };
+        D3D12_ROOT_SIGNATURE_DESC blitDesc{};
+        blitDesc.NumParameters = 1;
+        blitDesc.pParameters = blitParams;
+        ComPtr<ID3DBlob> blitBlob;
+        ComPtr<ID3DBlob> blitErr;
+        CHECK(SUCCEEDED(::D3D12SerializeRootSignature(&blitDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blitBlob, &blitErr)),
+              "subtest blit root sig serialize");
+        ComPtr<ID3D12RootSignature> gfxSig;
+        CHECK(SUCCEEDED(fx.device->CreateRootSignature(0, blitBlob->GetBufferPointer(), blitBlob->GetBufferSize(), IID_PPV_ARGS(&gfxSig))),
+              "subtest blit root sig create");
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC gpso{};
+        gpso.pRootSignature = gfxSig.Get();
+        gpso.VS = { blitVs.data(), blitVs.size() };
+        gpso.PS = { blitPs.data(), blitPs.size() };
+        gpso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        gpso.SampleMask = 0xFFFFFFFFu;
+        gpso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        gpso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        gpso.RasterizerState.DepthClipEnable = TRUE;
+        gpso.DepthStencilState.DepthEnable = FALSE;
+        gpso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        gpso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        gpso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        gpso.NumRenderTargets = 1;
+        gpso.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        gpso.SampleDesc.Count = 2;
+        ComPtr<ID3D12PipelineState> gfxPso;
+        CHECK(SUCCEEDED(fx.device->CreateGraphicsPipelineState(&gpso, IID_PPV_ARGS(&gfxPso))), "subtest graphics PSO");
+        if (gfxPso) {
+            fx.device->CreateShaderResourceView(tex.Get(), nullptr, fx.SrvCpuAt(0));
+            fx.ExecuteAndWait(); // fresh list
+            fx.ClearValidationMessages();
+            ID3D12GraphicsCommandList* list2 = fx.cmdList.Get();
+            CHECK(SUCCEEDED(list2->Reset(fx.alloc.Get(), gfxPso.Get())), "subtest Reset with initial PSO");
+            fx.Transition(tex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+            list2->SetPipelineState(nullptr);
+            cbr::HookManager::Get().RestoreDX12CmdListState(list2);
+            list2->SetGraphicsRootSignature(gfxSig.Get());
+            list2->SetDescriptorHeaps(1, heaps);
+            list2->SetGraphicsRootDescriptorTable(0, { srvGpu });
+            D3D12_CPU_DESCRIPTOR_HANDLE rtvHandles[] = { rtv0 };
+            list2->OMSetRenderTargets(1, rtvHandles, FALSE, nullptr);
+            list2->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list2->DrawInstanced(3, 1, 0, 0);
+            fx.ExecuteAndWait();
+            fx.CountValidationErrors("hook-reset-pso");
+        }
+    } else {
+        std::printf("  SKIP hook-reset-pso subtest: blit DXIL unavailable\n");
+    }
+
+    cbr::HookManager::Get().UninstallDX12Hooks();
+}
+
 } // namespace
 
 int main() {
@@ -1497,6 +1689,7 @@ int main() {
     TestMsaaReconstruct(fx);
     TestProductionDx12Dispatch(fx);
     TestSwapchainResize(fx);
+    TestHookedStateTrackingAndRestore(fx);
 
     fx.CountValidationErrors("final");
     if (g_failures == 0) {

@@ -397,6 +397,8 @@ if(CBR_BUILD_TESTS)
             tests/test_dx12_pipeline.cpp
             ${CBR_TEST_CORE_SOURCES}
             ${CBR_SOURCE_DIR}/hooks.cpp
+            ${CBR_SOURCE_DIR}/hooks_dx12.cpp
+            ${CBR_SOURCE_DIR}/hooks_fsr2.cpp
             ${CBR_SOURCE_DIR}/cbr_engine.cpp
             ${CBR_SOURCE_DIR}/ui_overlay.cpp
         )

@@ -196,12 +196,12 @@ public:
     void RecordDX12ResourceBarrier(void* resource, uint32_t subresource, uint32_t stateAfter, uint32_t barrierFlags);
     [[nodiscard]] bool HasDX12TrackedState(void* resource) const;
     [[nodiscard]] uint32_t GetDX12TrackedState(void* resource, uint32_t subresource = kDx12AllSubresources) const;
-    void EraseDX12TrackedState(void* resource);
+    bool EraseDX12TrackedState(void* resource);
 
     // DX12 game-resource metadata recorded by the device creation hooks.
     void RecordDX12ResourceMetadata(void* resource, const DX12ResourceMeta& meta);
     [[nodiscard]] bool LookupDX12ResourceMetadata(void* resource, DX12ResourceMeta& outMeta) const;
-    void EraseDX12ResourceMetadata(void* resource);
+    bool EraseDX12ResourceMetadata(void* resource);
 
     // Captured quarter-resolution MSAA attachments (hooks_dx12 owns the COM
     // references; see DX12CapturedAttachments). Setters copy pointers/meta.

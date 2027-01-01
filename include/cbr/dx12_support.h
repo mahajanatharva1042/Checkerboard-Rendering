@@ -306,12 +306,13 @@ public:
         return true;
     }
 
-    void Erase(void* resource) {
-        if (!resource) return;
+    bool Erase(void* resource) {
+        if (!resource) return false;
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_states.erase(resource);
-        EraseSubresourcesLocked(resource);
-        ErasePendingLocked(resource);
+        bool erased = m_states.erase(resource) > 0u;
+        erased = EraseSubresourcesLocked(resource) || erased;
+        erased = ErasePendingLocked(resource) || erased;
+        return erased;
     }
 
     void Clear() {
@@ -336,18 +337,22 @@ private:
         return false;
     }
 
-    void EraseSubresourcesLocked(void* resource) {
+    bool EraseSubresourcesLocked(void* resource) {
+        bool erased = false;
         for (auto it = m_subStates.begin(); it != m_subStates.end();) {
-            if (it->first.first == resource) it = m_subStates.erase(it);
+            if (it->first.first == resource) { it = m_subStates.erase(it); erased = true; }
             else ++it;
         }
+        return erased;
     }
 
-    void ErasePendingLocked(void* resource) {
+    bool ErasePendingLocked(void* resource) {
+        bool erased = false;
         for (auto it = m_pending.begin(); it != m_pending.end();) {
-            if (it->first.first == resource) it = m_pending.erase(it);
+            if (it->first.first == resource) { it = m_pending.erase(it); erased = true; }
             else ++it;
         }
+        return erased;
     }
 
     struct SubKeyHash {

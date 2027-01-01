@@ -1476,8 +1476,8 @@ uint32_t RenderTargetManager::GetDX12TrackedState(void* resource, uint32_t subre
     return m_dx12StateTracker.GetState(resource, subresource);
 }
 
-void RenderTargetManager::EraseDX12TrackedState(void* resource) {
-    m_dx12StateTracker.Erase(resource);
+bool RenderTargetManager::EraseDX12TrackedState(void* resource) {
+    return m_dx12StateTracker.Erase(resource);
 }
 
 void RenderTargetManager::RecordDX12ResourceMetadata(void* resource, const DX12ResourceMeta& meta) {
@@ -1495,10 +1495,10 @@ bool RenderTargetManager::LookupDX12ResourceMetadata(void* resource, DX12Resourc
     return true;
 }
 
-void RenderTargetManager::EraseDX12ResourceMetadata(void* resource) {
-    if (!resource) return;
+bool RenderTargetManager::EraseDX12ResourceMetadata(void* resource) {
+    if (!resource) return false;
     std::unique_lock<std::shared_mutex> lock(m_dx12MetaMutex);
-    m_dx12ResourceMeta.erase(resource);
+    return m_dx12ResourceMeta.erase(resource) > 0u;
 }
 
 void RenderTargetManager::SetDX12CapturedAttachments(const DX12CapturedAttachments& captured) {
