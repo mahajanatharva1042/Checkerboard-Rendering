@@ -1524,16 +1524,22 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
 
     // Root signatures: A = [Constants4, SrvTable, CBV, SRV, UAV],
     // B = [CBV, Constants2, SrvTable] (param kinds deliberately differ).
-    auto makeSig = [&](const std::vector<D3D12_ROOT_PARAMETER>& params) -> ComPtr<ID3D12RootSignature> {
+    auto makeSig = [&](const char* label, const std::vector<D3D12_ROOT_PARAMETER>& params) -> ComPtr<ID3D12RootSignature> {
         D3D12_ROOT_SIGNATURE_DESC desc{};
         desc.NumParameters = static_cast<UINT>(params.size());
         desc.pParameters = params.data();
         desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
         ComPtr<ID3DBlob> blob;
         ComPtr<ID3DBlob> err;
-        if (FAILED(::D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err))) return nullptr;
+        const HRESULT hrSer = ::D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err);
+        CHECK(SUCCEEDED(hrSer) && blob, "serialize root sig %s hr=0x%08lX err=%s", label,
+              static_cast<unsigned long>(hrSer),
+              (err && err->GetBufferPointer()) ? static_cast<const char*>(err->GetBufferPointer()) : "(none)");
+        if (FAILED(hrSer) || !blob) return nullptr;
         ComPtr<ID3D12RootSignature> sig;
-        if (FAILED(fx.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&sig)))) return nullptr;
+        const HRESULT hrCreate = fx.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&sig));
+        CHECK(SUCCEEDED(hrCreate) && sig, "create root sig %s hr=0x%08lX", label, static_cast<unsigned long>(hrCreate));
+        if (FAILED(hrCreate)) return nullptr;
         return sig;
     };
     D3D12_DESCRIPTOR_RANGE srvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
@@ -1548,7 +1554,7 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
     paramsA[3].Descriptor = { 0, 0 };
     paramsA[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     paramsA[4].Descriptor = { 0, 0 };
-    auto sigA = makeSig(paramsA);
+    auto sigA = makeSig("A", paramsA);
     std::vector<D3D12_ROOT_PARAMETER> paramsB(3);
     paramsB[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     paramsB[0].Descriptor = { 0, 0 };
@@ -1556,8 +1562,8 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
     paramsB[1].Constants = { 0, 0, 2 };
     paramsB[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     paramsB[2].DescriptorTable = { 1, &srvRange };
-    auto sigB = makeSig(paramsB);
-    CHECK(sigA && sigB, "subtest root signatures");
+    auto sigB = makeSig("B", paramsB);
+    CHECK(sigA && sigB, "subtest root signatures (sigA=%p sigB=%p)", static_cast<void*>(sigA.Get()), static_cast<void*>(sigB.Get()));
     if (!sigA || !sigB) {
         cbr::HookManager::Get().UninstallDX12Hooks();
         return;
