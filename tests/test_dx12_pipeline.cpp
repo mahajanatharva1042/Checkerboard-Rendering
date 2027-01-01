@@ -1478,6 +1478,10 @@ void TestSwapchainResize(Fixture& fx) {
 // and duplicate capture of one resource does not leak COM references.
 void TestHookedStateTrackingAndRestore(Fixture& fx) {
     std::printf("-- Hooked DX12 state tracking / restore subtest --\n");
+    // MinHook must be initialized first (production does this via
+    // CBREngine::TryInstallHooks -> HookManager::Initialize); without it
+    // every MH_CreateHook fails with MH_ERROR_NOT_INITIALIZED.
+    CHECK(cbr::HookManager::Get().Initialize(), "HookManager::Initialize (MH_Initialize) must succeed");
     const bool hooksInstalled = cbr::HookManager::Get().InstallDX12Hooks();
     CHECK(hooksInstalled, "InstallDX12Hooks must succeed on this runner (coverage must not silently skip)");
     if (!hooksInstalled) return;
