@@ -6,7 +6,7 @@ permissions:
 
 on:
   push:
-    branches: [ main, master, feature/cbr-pipeline, 'feature/**' ]
+    branches: [ main, master, feature/cbr-pipeline, 'feature/**', 'feat/**' ]
     tags:
       - 'v*'
   pull_request:
