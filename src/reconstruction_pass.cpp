@@ -880,6 +880,122 @@ inline void ReleaseBlobOrCom(void*& obj) {
     }
     obj = nullptr;
 }
+
+// Root-signature 1.1 types (D3D12_DESCRIPTOR_RANGE1 adds per-range Flags).
+struct MinimalD3D12DescriptorRange1 {
+    uint32_t RangeType;
+    uint32_t NumDescriptors;
+    uint32_t BaseShaderRegister;
+    uint32_t RegisterSpace;
+    uint32_t Flags;
+    uint32_t OffsetInDescriptorsFromTableStart;
+};
+static_assert(sizeof(MinimalD3D12DescriptorRange1) == 24, "D3D12_DESCRIPTOR_RANGE1 size mismatch");
+// D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+constexpr uint32_t kDx12RangeFlagDataStaticWhileSetAtExecute = 0x4u;
+
+struct MinimalD3D12RootDescriptorTable1 {
+    uint32_t NumDescriptorRanges;
+    const MinimalD3D12DescriptorRange1* pDescriptorRanges;
+};
+
+struct MinimalD3D12RootDescriptor1 {
+    uint32_t ShaderRegister;
+    uint32_t RegisterSpace;
+    uint32_t Flags;
+};
+
+struct MinimalD3D12RootParameter1 {
+    uint32_t ParameterType;
+    union {
+        MinimalD3D12RootDescriptorTable1 DescriptorTable;
+        MinimalD3D12RootConstants        Constants;
+        MinimalD3D12RootDescriptor1      Descriptor;
+    };
+    uint32_t ShaderVisibility;
+};
+static_assert(sizeof(MinimalD3D12RootParameter1) == 32, "D3D12_ROOT_PARAMETER1 size mismatch");
+
+struct MinimalD3D12RootSignatureDesc1 {
+    uint32_t                          NumParameters;
+    const MinimalD3D12RootParameter1* pParameters;
+    uint32_t                          NumStaticSamplers;
+    const MinimalD3D12StaticSamplerDesc* pStaticSamplers;
+    uint32_t                          Flags;
+};
+
+struct MinimalD3D12VersionedRootSignatureDesc {
+    uint32_t Version;
+    union {
+        MinimalD3D12RootSignatureDesc  Desc_1_0;
+        MinimalD3D12RootSignatureDesc1 Desc_1_1;
+    };
+};
+static_assert(sizeof(MinimalD3D12VersionedRootSignatureDesc) == 48,
+              "D3D12_VERSIONED_ROOT_SIGNATURE_DESC size mismatch");
+
+// Serializes a 1.1 root signature when available (enabling per-range flags
+// such as DATA_STATIC_WHILE_SET_AT_EXECUTE on read-only SRV ranges); falls
+// back to 1.0 serialization (flags dropped) on older runtimes.
+static bool SerializeDx12RootSignature11(HMODULE d3d12Mod, const MinimalD3D12RootParameter1* params,
+                                         uint32_t numParams, const MinimalD3D12StaticSamplerDesc* statics,
+                                         uint32_t numStatics, void** outBlob, void** outErr) {
+    *outBlob = nullptr;
+    if (outErr) *outErr = nullptr;
+    if (!d3d12Mod || !params) return false;
+    typedef long (__stdcall *PFN_SerializeVersioned)(const void*, void**, void**);
+    if (auto pfn = reinterpret_cast<PFN_SerializeVersioned>(GetProcAddress(d3d12Mod, "D3D12SerializeVersionedRootSignature"))) {
+        MinimalD3D12VersionedRootSignatureDesc vdesc{};
+        vdesc.Version = 2u; // D3D_ROOT_SIGNATURE_VERSION_1_1
+        vdesc.Desc_1_1.NumParameters = numParams;
+        vdesc.Desc_1_1.pParameters = params;
+        vdesc.Desc_1_1.NumStaticSamplers = numStatics;
+        vdesc.Desc_1_1.pStaticSamplers = statics;
+        vdesc.Desc_1_1.Flags = 0;
+        if (pfn(&vdesc, outBlob, outErr) >= 0 && *outBlob) return true;
+        ReleaseBlobOrCom(*outBlob);
+        *outBlob = nullptr;
+        if (outErr) { ReleaseBlobOrCom(*outErr); *outErr = nullptr; }
+    }
+    // Fallback: convert to 1.0 params (range flags dropped) and serialize.
+    std::vector<MinimalD3D12DescriptorRange> ranges;
+    ranges.reserve(numParams * 2u);
+    std::vector<MinimalD3D12RootParameter> paramsV1(numParams);
+    std::vector<uint32_t> tableStarts(numParams, 0u);
+    std::vector<uint32_t> tableCounts(numParams, 0u);
+    for (uint32_t i = 0; i < numParams; ++i) {
+        const auto& p1 = params[i];
+        auto& pv = paramsV1[i];
+        pv.ParameterType = p1.ParameterType;
+        pv.ShaderVisibility = p1.ShaderVisibility;
+        if (p1.ParameterType == kD3D12RootParamTypeDescriptorTable) {
+            tableStarts[i] = static_cast<uint32_t>(ranges.size());
+            tableCounts[i] = p1.DescriptorTable.NumDescriptorRanges;
+            for (uint32_t r = 0; r < p1.DescriptorTable.NumDescriptorRanges; ++r) {
+                const auto& r1 = p1.DescriptorTable.pDescriptorRanges[r];
+                ranges.push_back(MinimalD3D12DescriptorRange{ r1.RangeType, r1.NumDescriptors, r1.BaseShaderRegister, r1.RegisterSpace, r1.OffsetInDescriptorsFromTableStart });
+            }
+        } else if (p1.ParameterType == kD3D12RootParamType32BitConstants) {
+            pv.Constants = p1.Constants;
+        } else {
+            pv.Descriptor = { p1.Descriptor.ShaderRegister, p1.Descriptor.RegisterSpace };
+        }
+    }
+    for (uint32_t i = 0; i < numParams; ++i) {
+        if (paramsV1[i].ParameterType == kD3D12RootParamTypeDescriptorTable) {
+            paramsV1[i].DescriptorTable = { tableCounts[i], ranges.empty() ? nullptr : ranges.data() + tableStarts[i] };
+        }
+    }
+    MinimalD3D12RootSignatureDesc desc{};
+    desc.NumParameters = numParams;
+    desc.pParameters = paramsV1.data();
+    desc.NumStaticSamplers = numStatics;
+    desc.pStaticSamplers = statics;
+    desc.Flags = 0;
+    typedef long (__stdcall *PFN_SerializeV1)(const MinimalD3D12RootSignatureDesc*, uint32_t, void**, void**);
+    auto pfn1 = reinterpret_cast<PFN_SerializeV1>(GetProcAddress(d3d12Mod, "D3D12SerializeRootSignature"));
+    return pfn1 && pfn1(&desc, 1u /* D3D_ROOT_SIGNATURE_VERSION_1_0 */, outBlob, outErr) >= 0 && *outBlob != nullptr;
+}
 #endif
 
 } // namespace
@@ -2368,15 +2484,6 @@ bool ReconstructionPass::CreateDX12Pipeline() {
         return false;
     }
 
-    typedef long (__stdcall *PFN_D3D12SerializeRootSignature)(
-        const MinimalD3D12RootSignatureDesc*, uint32_t, void**, void**);
-    auto pfnSerializeRootSig = reinterpret_cast<PFN_D3D12SerializeRootSignature>(
-        reinterpret_cast<void*>(GetProcAddress(d3d12Mod, "D3D12SerializeRootSignature")));
-    if (!pfnSerializeRootSig) {
-        CBR_LOG_ERROR("CreateDX12Pipeline: D3D12SerializeRootSignature not found.");
-        return false;
-    }
-
     // Phase 2: FP16 capability (D3D12_FEATURE_D3D12_OPTIONS4::Native16BitShaderOpsSupported,
     // CheckFeatureSupport = device vmt[13], feature id 23; struct is 12 bytes,
     // Native16BitShaderOpsSupported at offset 8). SM 6.2 DXIL variants are
@@ -2441,15 +2548,15 @@ bool ReconstructionPass::CreateDX12Pipeline() {
                  usedShaderName.c_str(), native16Supported ? 1 : 0);
 
     // 2. Serialize root signature matching shaders/cbr_reconstruct.hlsl (b0 constants, t0..t4 SRVs, u0..u1 UAVs, s0..s1 Samplers, b1 camera CBV)
-    MinimalD3D12DescriptorRange srvRange{ kD3D12DescriptorRangeSRV, 5, 0, 0, 0xFFFFFFFFu };
-    MinimalD3D12DescriptorRange uavRange{ kD3D12DescriptorRangeUAV, 2, 0, 0, 0xFFFFFFFFu };
+    MinimalD3D12DescriptorRange1 srvRange{ kD3D12DescriptorRangeSRV, 5, 0, 0, kDx12RangeFlagDataStaticWhileSetAtExecute, 0xFFFFFFFFu };
+    MinimalD3D12DescriptorRange1 uavRange{ kD3D12DescriptorRangeUAV, 2, 0, 0, 0u, 0xFFFFFFFFu };
 
     // Samplers are STATIC (s0 linear-clamp, s1 point-clamp): no sampler
     // descriptor-table parameter and no sampler heap binding at dispatch.
     MinimalD3D12StaticSamplerDesc staticSamplers[2]{};
     FillDefaultStaticSamplers(staticSamplers);
 
-    MinimalD3D12RootParameter rootParams[4]{};
+    MinimalD3D12RootParameter1 rootParams[4]{};
     rootParams[0].ParameterType = kD3D12RootParamType32BitConstants;
     rootParams[0].Constants = { 0, 0, static_cast<uint32_t>(sizeof(ReconstructionPushConstants) / 4u) };
     rootParams[0].ShaderVisibility = kD3D12ShaderVisibilityAll;
@@ -2463,21 +2570,15 @@ bool ReconstructionPass::CreateDX12Pipeline() {
     rootParams[2].ShaderVisibility = kD3D12ShaderVisibilityAll;
 
     rootParams[3].ParameterType = kD3D12RootParamTypeCBV;
-    rootParams[3].Descriptor = { 1, 0 };
+    rootParams[3].Descriptor = { 1, 0, 0 };
     rootParams[3].ShaderVisibility = kD3D12ShaderVisibilityAll;
-
-    MinimalD3D12RootSignatureDesc rsDesc{};
-    rsDesc.NumParameters = 4;
-    rsDesc.pParameters = rootParams;
-    rsDesc.NumStaticSamplers = 2;
-    rsDesc.pStaticSamplers = staticSamplers;
 
     void* rsBlob = nullptr;
     void* rsErrBlob = nullptr;
-    const long hrSer = pfnSerializeRootSig(&rsDesc, kD3D12RootSignatureVersion1, &rsBlob, &rsErrBlob);
+    const bool serOk = SerializeDx12RootSignature11(d3d12Mod, rootParams, 4, staticSamplers, 2, &rsBlob, &rsErrBlob);
     ReleaseBlobOrCom(rsErrBlob);
-    if (hrSer < 0 || !rsBlob) {
-        CBR_LOG_ERROR("CreateDX12Pipeline: D3D12SerializeRootSignature failed (0x%08lX).", static_cast<unsigned long>(hrSer));
+    if (!serOk || !rsBlob) {
+        CBR_LOG_ERROR("CreateDX12Pipeline: root signature serialization failed.");
         ReleaseBlobOrCom(rsBlob);
         ReleaseBlobOrCom(compiledShaderBlob);
         return false;
@@ -2683,15 +2784,6 @@ bool ReconstructionPass::CreateDX12TemporalPipeline() {
         CBR_LOG_WARN("CreateDX12TemporalPipeline: d3d12.dll unavailable.");
         return false;
     }
-    typedef long (__stdcall *PFN_D3D12SerializeRootSignature)(
-        const MinimalD3D12RootSignatureDesc*, uint32_t, void**, void**);
-    auto pfnSerializeRootSig = reinterpret_cast<PFN_D3D12SerializeRootSignature>(
-        reinterpret_cast<void*>(GetProcAddress(d3d12Mod, "D3D12SerializeRootSignature")));
-    if (!pfnSerializeRootSig) {
-        CBR_LOG_ERROR("CreateDX12TemporalPipeline: D3D12SerializeRootSignature not found.");
-        return false;
-    }
-
     // FSR 2 temporal variant: shaders/cbr_temporal_1x.hlsl (HLSL port of the
     // Vulkan cbr_temporal_1x.comp: reactive t5/t6, variable ratio).
     // SM 6.2 FP16 DXIL is preferred when the device supports native 16-bit ops
@@ -2751,12 +2843,12 @@ bool ReconstructionPass::CreateDX12TemporalPipeline() {
 
     // Root signature mirrors the main pipeline except SRV range covers t0..t6.
     // Samplers are STATIC (s0/s1), as in the main pipeline.
-    MinimalD3D12DescriptorRange srvRange{ kD3D12DescriptorRangeSRV, 7, 0, 0, 0xFFFFFFFFu };
-    MinimalD3D12DescriptorRange uavRange{ kD3D12DescriptorRangeUAV, 2, 0, 0, 0xFFFFFFFFu };
+    MinimalD3D12DescriptorRange1 srvRange{ kD3D12DescriptorRangeSRV, 7, 0, 0, kDx12RangeFlagDataStaticWhileSetAtExecute, 0xFFFFFFFFu };
+    MinimalD3D12DescriptorRange1 uavRange{ kD3D12DescriptorRangeUAV, 2, 0, 0, 0u, 0xFFFFFFFFu };
     MinimalD3D12StaticSamplerDesc staticSamplers[2]{};
     FillDefaultStaticSamplers(staticSamplers);
 
-    MinimalD3D12RootParameter rootParams[4]{};
+    MinimalD3D12RootParameter1 rootParams[4]{};
     rootParams[0].ParameterType = kD3D12RootParamType32BitConstants;
     rootParams[0].Constants = { 0, 0, static_cast<uint32_t>(sizeof(ReconstructionPushConstants) / 4u) };
     rootParams[0].ShaderVisibility = kD3D12ShaderVisibilityAll;
@@ -2767,21 +2859,15 @@ bool ReconstructionPass::CreateDX12TemporalPipeline() {
     rootParams[2].DescriptorTable = { 1, &uavRange };
     rootParams[2].ShaderVisibility = kD3D12ShaderVisibilityAll;
     rootParams[3].ParameterType = kD3D12RootParamTypeCBV;
-    rootParams[3].Descriptor = { 1, 0 };
+    rootParams[3].Descriptor = { 1, 0, 0 };
     rootParams[3].ShaderVisibility = kD3D12ShaderVisibilityAll;
-
-    MinimalD3D12RootSignatureDesc rsDesc{};
-    rsDesc.NumParameters = 4;
-    rsDesc.pParameters = rootParams;
-    rsDesc.NumStaticSamplers = 2;
-    rsDesc.pStaticSamplers = staticSamplers;
 
     void* rsBlob = nullptr;
     void* rsErrBlob = nullptr;
-    const long hrSer = pfnSerializeRootSig(&rsDesc, kD3D12RootSignatureVersion1, &rsBlob, &rsErrBlob);
+    const bool serOk = SerializeDx12RootSignature11(d3d12Mod, rootParams, 4, staticSamplers, 2, &rsBlob, &rsErrBlob);
     ReleaseBlobOrCom(rsErrBlob);
-    if (hrSer < 0 || !rsBlob) {
-        CBR_LOG_ERROR("CreateDX12TemporalPipeline: D3D12SerializeRootSignature failed (0x%08lX).", static_cast<unsigned long>(hrSer));
+    if (!serOk || !rsBlob) {
+        CBR_LOG_ERROR("CreateDX12TemporalPipeline: root signature serialization failed.");
         ReleaseBlobOrCom(rsBlob);
         ReleaseBlobOrCom(compiledShaderBlob);
         return false;
@@ -2844,25 +2930,20 @@ bool ReconstructionPass::CreateDX12TemporalPipeline() {
         std::string directUsedName;
         if (LoadDX12ShaderBytecode(directCandidates, "cbr_temporal_1x.hlsl", directMacros,
                                    directBytes, directBlob, &directUsedName)) {
-            MinimalD3D12DescriptorRange directUavRange{ kD3D12DescriptorRangeUAV, 3, 0, 0, 0xFFFFFFFFu };
-            MinimalD3D12RootParameter directParams[4]{};
+            MinimalD3D12DescriptorRange1 directUavRange{ kD3D12DescriptorRangeUAV, 3, 0, 0, 0u, 0xFFFFFFFFu };
+            MinimalD3D12RootParameter1 directParams[4]{};
             directParams[0] = rootParams[0];
             directParams[1] = rootParams[1];
             directParams[2].ParameterType = kD3D12RootParamTypeDescriptorTable;
             directParams[2].DescriptorTable = { 1, &directUavRange };
             directParams[2].ShaderVisibility = kD3D12ShaderVisibilityAll;
             directParams[3] = rootParams[3];
-            MinimalD3D12RootSignatureDesc directDesc{};
-            directDesc.NumParameters = 4;
-            directDesc.pParameters = directParams;
-            directDesc.NumStaticSamplers = 2;
-            directDesc.pStaticSamplers = staticSamplers;
             void* directBlobSig = nullptr;
             void* directErrBlob = nullptr;
-            const long hrSerD = pfnSerializeRootSig(&directDesc, kD3D12RootSignatureVersion1, &directBlobSig, &directErrBlob);
+            const bool serOkD = SerializeDx12RootSignature11(d3d12Mod, directParams, 4, staticSamplers, 2, &directBlobSig, &directErrBlob);
             ReleaseBlobOrCom(directErrBlob);
             void* directRootSig = nullptr;
-            if (hrSerD >= 0 && directBlobSig) {
+            if (serOkD && directBlobSig) {
                 const long hrRsD = pfnCreateRootSig(m_d3d12Device, 0, GetBlobPtr(directBlobSig), GetBlobSize(directBlobSig), &kIID_ID3D12RootSignature, &directRootSig);
                 if (hrRsD < 0 || !directRootSig) {
                     ReleaseBlobOrCom(directRootSig);
@@ -2915,29 +2996,18 @@ bool ReconstructionPass::CreateDX12BlitPipeline() {
         d3d12Mod = LoadLibraryExA("d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
     if (!d3d12Mod) return false;
-    typedef long (__stdcall *PFN_D3D12SerializeRootSignature)(
-        const MinimalD3D12RootSignatureDesc*, uint32_t, void**, void**);
-    auto pfnSerializeRootSig = reinterpret_cast<PFN_D3D12SerializeRootSignature>(
-        reinterpret_cast<void*>(GetProcAddress(d3d12Mod, "D3D12SerializeRootSignature")));
-    if (!pfnSerializeRootSig) return false;
-
     // Root signature: single SRV descriptor table (t0 = 1x source texture).
-    MinimalD3D12DescriptorRange srvRange{ kD3D12DescriptorRangeSRV, 1, 0, 0, 0xFFFFFFFFu };
-    MinimalD3D12RootParameter rootParams[1]{};
+    MinimalD3D12DescriptorRange1 srvRange{ kD3D12DescriptorRangeSRV, 1, 0, 0, kDx12RangeFlagDataStaticWhileSetAtExecute, 0xFFFFFFFFu };
+    MinimalD3D12RootParameter1 rootParams[1]{};
     rootParams[0].ParameterType = kD3D12RootParamTypeDescriptorTable;
     rootParams[0].DescriptorTable = { 1, &srvRange };
     rootParams[0].ShaderVisibility = kD3D12ShaderVisibilityAll;
-    MinimalD3D12RootSignatureDesc rsDesc{};
-    rsDesc.NumParameters = 1;
-    rsDesc.pParameters = rootParams;
     // PS samples with s0: bind it as a static sampler (no sampler heap needed).
     MinimalD3D12StaticSamplerDesc blitStaticSamplers[2]{};
     FillDefaultStaticSamplers(blitStaticSamplers);
-    rsDesc.NumStaticSamplers = 2;
-    rsDesc.pStaticSamplers = blitStaticSamplers;
     void* rsBlob = nullptr;
     void* rsErrBlob = nullptr;
-    if (pfnSerializeRootSig(&rsDesc, kD3D12RootSignatureVersion1, &rsBlob, &rsErrBlob) < 0 || !rsBlob) {
+    if (!SerializeDx12RootSignature11(d3d12Mod, rootParams, 1, blitStaticSamplers, 2, &rsBlob, &rsErrBlob) || !rsBlob) {
         ReleaseBlobOrCom(rsBlob);
         ReleaseBlobOrCom(rsErrBlob);
         return false;
