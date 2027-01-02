@@ -154,7 +154,8 @@ struct DX12RenderTargetSet {
     // 1x1 dummy textures bound when a game omits velocity/reactive masks.
     DX12TextureResource dummyFloat;  // R32_FLOAT (reactive/transparency/depth fallback)
     DX12TextureResource dummyFloat2; // R16G16_FLOAT (velocity fallback)
-    void*               poolHeap{ nullptr }; // dedicated placed-resource heap (tier>=2 pool path)
+    void*               poolHeap{ nullptr }; // dedicated placed-resource heap (tier>=2 unified; tier1: non-RT/DS heap)
+    void*               poolHeapRtDs{ nullptr }; // tier1 only: ALLOW_ONLY_RT_DS_TEXTURES heap (quarter MSAA pair)
     void*               srvUavHeap{ nullptr };
     void*               samplerHeap{ nullptr };
     // Per-frame scratch CBV/SRV/UAV heap for zero-copy game-resource views
