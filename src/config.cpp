@@ -361,6 +361,12 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                 parsed.skipStage2Guide = ParseBool(val, parsed.skipStage2Guide);
             } else if (key == "Temporal1xNoLds") {
                 parsed.temporal1xNoLds = ParseBool(val, parsed.temporal1xNoLds);
+            } else if (key == "HistoryFilter") {
+                const std::string upper = ToUpper(val);
+                if (upper == "AUTO") parsed.historyFilter = "auto";
+                else if (upper == "CATMULL_ROM" || upper == "CATMULLROM") parsed.historyFilter = "catmull_rom";
+                else if (upper == "BILINEAR") parsed.historyFilter = "bilinear";
+                else warnings.emplace_back("Unknown HistoryFilter '" + val + "'; keeping previous.");
             } else if (key == "JitterPattern") {
                 if (ToUpper(val) == "HALTON") {
                     warnings.emplace_back("JitterPattern=Halton is not implemented yet; using Checkerboard.");
@@ -504,7 +510,8 @@ bool ConfigManager::Save(const std::filesystem::path& configPath) {
     file << "VelocityScaleY = " << snapshot.velocityScaleY << "\n";
     file << "EnableCameraMotionFallback = " << (snapshot.enableCameraMotionFallback ? "true" : "false") << "\n";
     file << "SkipStage2Guide = " << (snapshot.skipStage2Guide ? "true" : "false") << "\n";
-    file << "Temporal1xNoLds = " << (snapshot.temporal1xNoLds ? "true" : "false") << "\n\n";
+    file << "Temporal1xNoLds = " << (snapshot.temporal1xNoLds ? "true" : "false") << "\n";
+    file << "HistoryFilter = " << snapshot.historyFilter << " ; auto|catmull_rom|bilinear (auto=bilinear on UMA/APU)\n\n";
 
     file << "[Jitter]\n";
     // Halton is reserved/not implemented: always persist Checkerboard so a

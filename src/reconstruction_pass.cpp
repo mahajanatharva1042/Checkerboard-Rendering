@@ -2689,7 +2689,19 @@ bool ReconstructionPass::CreateDX12TemporalPipeline() {
     // which CreateDX12Pipeline sets before this runs); the no-LDS variant is
     // selected by Temporal1xNoLds, mirroring the Vulkan pipeline choice.
     const bool preferFp16 = m_dx12Fp16Enabled.load(std::memory_order_acquire);
-    const bool wantNoLds = ConfigManager::Get().GetConfig().temporal1xNoLds;
+    // HistoryFilter (auto|catmull_rom|bilinear): bilinear selects the no-LDS
+    // 1-tap hardware-bilinear variant; auto picks bilinear only on UMA/APUs
+    // (bandwidth-starved shared DDR4), Catmull-Rom elsewhere.
+    const bool wantNoLds = [&]() {
+        const CBRConfig& cfg = ConfigManager::Get().GetConfig();
+        if (cfg.temporal1xNoLds) return true;
+        if (cfg.historyFilter == "bilinear") return true;
+        if (cfg.historyFilter == "auto") {
+            const DX12GpuProfile prof = RenderTargetManager::Get().GetDX12GpuProfile();
+            return prof.probed && prof.isUma;
+        }
+        return false; // catmull_rom (and any unknown value fails safe to LDS)
+    }();
     std::vector<std::string> shaderCandidates;
     if (wantNoLds) {
         if (preferFp16) {

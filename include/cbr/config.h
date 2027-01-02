@@ -91,6 +91,10 @@ struct CBRConfig {
     bool            skipStage2Guide{ false };
     // Use direct texelFetch variant (cbr_temporal_1x_nolds[_fp16].spv) without LDS preload for A/B benchmarking.
     bool            temporal1xNoLds{ false };
+    // History sampling filter for the DX12 temporal path: "auto" (Catmull-Rom
+    // on discrete GPUs, bilinear on UMA/APUs), "catmull_rom", or "bilinear"
+    // (1-tap hardware bilinear via the no-LDS variant). Canonical lowercase.
+    std::string     historyFilter{ "auto" };
 
     // Jitter
     JitterPattern jitterPattern{ JitterPattern::Checkerboard };
