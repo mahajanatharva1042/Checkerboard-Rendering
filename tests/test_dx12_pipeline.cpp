@@ -1669,6 +1669,35 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
                 list3->Dispatch(1, 1, 1);
                 fx.ExecuteAndWait();
                 fx.CountValidationErrors("hook-restore-dispatch");
+
+                // Bilinear (no-LDS) variant dispatch on the same restored
+                // state + dual-compile assertions (FP32/FP16/nolds blobs).
+                CHECK(!LoadShaderDxil("cbr_temporal_1x_fp16.dxil").empty(),
+                      "cbr_temporal_1x_fp16.dxil must exist (dual-compile check)");
+                const std::vector<uint8_t> dxilN = LoadShaderDxil("cbr_temporal_1x_nolds.dxil");
+                CHECK(!dxilN.empty(), "cbr_temporal_1x_nolds.dxil must exist (dual-compile check)");
+                if (!dxilN.empty()) {
+                    auto psoN = fx.CreateCso(sigT.Get(), dxilN);
+                    if (psoN) {
+                        fx.ExecuteAndWait(); // fresh list
+                        fx.ClearValidationMessages();
+                        ID3D12GraphicsCommandList* list4 = fx.cmdList.Get();
+                        ID3D12DescriptorHeap* heapsN[] = { fx.srvHeap.Get(), fx.samplerHeap.Get() };
+                        list4->SetDescriptorHeaps(2, heapsN);
+                        list4->SetComputeRootSignature(sigT.Get());
+                        const PushConstants pushN = MakePush(1, 64, 64, 0);
+                        list4->SetComputeRoot32BitConstants(0, static_cast<uint32_t>(sizeof(pushN) / 4u), &pushN, 0);
+                        list4->SetComputeRootDescriptorTable(1, fx.SrvGpuAt(0));
+                        list4->SetComputeRootDescriptorTable(2, fx.SrvGpuAt(16));
+                        list4->SetComputeRootDescriptorTable(3, fx.samplerHeap->GetGPUDescriptorHandleForHeapStart());
+                        if (cbvVaT) list4->SetComputeRootConstantBufferView(4, cbvVaT);
+                        cbr::HookManager::Get().RestoreDX12CmdListState(list4);
+                        list4->SetPipelineState(psoN.Get());
+                        list4->Dispatch(1, 1, 1);
+                        fx.ExecuteAndWait();
+                        fx.CountValidationErrors("hook-restore-dispatch-nolds");
+                    }
+                }
             }
         }
     }
@@ -1770,7 +1799,11 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
         CHECK(!cbr::RenderTargetManager::Get().AreDX12ResourcesCreated(), "pool destroyed");
         CHECK(cbr::RenderTargetManager::Get().GetDX12Resources().quarterColor.resource == nullptr,
               "pool quarter texture released on destroy");
-        CHECK(cbr::RenderTargetManager::Get().CreateDX12Resources(fx.device.Get()), "pool recreated");
+        // Resize cycle: recreate at a second resolution (quarter 320x180).
+        cbr::RenderTargetManager::Get().Initialize(640, 360);
+        CHECK(cbr::RenderTargetManager::Get().CreateDX12Resources(fx.device.Get()), "pool recreated at 640x360");
+        CHECK(cbr::RenderTargetManager::Get().GetDX12Resources().quarterColor.width == 320u,
+              "recreated quarter texture must match new dims");
         const auto rtmRes2 = cbr::RenderTargetManager::Get().GetDX12Resources();
         CHECK(rtmRes2.poolHeap != nullptr, "recreated placed pool heap must exist");
         CHECK(rtmRes2.quarterColor.resource != nullptr, "recreated quarter texture must exist");
