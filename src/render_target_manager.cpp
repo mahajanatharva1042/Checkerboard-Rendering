@@ -1122,6 +1122,36 @@ std::vector<Dx12PlacedPlanItem> RenderTargetManager::BuildDx12PoolPlan(const Tar
         kDxgiFormatR16G16Float, 1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateNonPixelSRV, false);
     return plan;
 }
+
+// Pins CBR pageable objects at HIGH residency via ID3D12Device1 (vmt[46],
+// verified against <d3d12.h>) so WDDM demotes game textures before CBR
+// history under VRAM pressure. Fail-open: QI/call failures only warn.
+// Deliberately does NOT touch IDXGIAdapter3::SetVideoMemoryReservation
+// (per-process, would shrink the game's own reservation).
+static void PinDx12ResidencyHigh(void* d3d12Device, void* const* objects, uint32_t count) {
+    if (!d3d12Device || !objects || count == 0) return;
+    void** devVmt = *reinterpret_cast<void***>(d3d12Device);
+    if (!devVmt || !devVmt[0]) return;
+    typedef long (__stdcall *PFN_QueryInterface)(void*, const GUID*, void**);
+    static const GUID kIID_ID3D12Device1 =
+        { 0x77acce80, 0x638e, 0x4e65, { 0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e } };
+    void* dev1 = nullptr;
+    if (reinterpret_cast<PFN_QueryInterface>(devVmt[0])(d3d12Device, &kIID_ID3D12Device1, &dev1) < 0 || !dev1) return;
+    void** dev1Vmt = *reinterpret_cast<void***>(dev1);
+    if (dev1Vmt && dev1Vmt[46]) {
+        typedef long (__stdcall *PFN_SetResidencyPriority)(void*, uint32_t, void* const*, const uint32_t*);
+        const uint32_t prioHigh = 0xa0010000u; // D3D12_RESIDENCY_PRIORITY_HIGH (MAXIMUM can E_ACCESSDENIED)
+        uint32_t priorities[16]{};
+        const uint32_t n = (count < 16u) ? count : 16u;
+        for (uint32_t i = 0; i < n; ++i) priorities[i] = prioHigh;
+        const long hr = reinterpret_cast<PFN_SetResidencyPriority>(dev1Vmt[46])(dev1, n, objects, priorities);
+        if (hr < 0) {
+            CBR_LOG_WARN("CreateDX12Resources: SetResidencyPriority(HIGH) returned 0x%08lX (continuing fail-open).",
+                         static_cast<unsigned long>(hr));
+        }
+    }
+    ReleaseD3D12Com(dev1);
+}
 #endif // defined(_WIN32)
 
 bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
@@ -1556,6 +1586,22 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
             pfnCreateUAV(d3d12Device, m_dx12Resources.dummyFloat2.resource, nullptr, nullptr, cpuMirrorAt(5));
         }
         m_dx12Resources.historyNeedsClear = true;
+    }
+
+    // Pin CBR memory at HIGH residency (placed pool heap covers every pool
+    // texture; committed fallback pins each texture). Fail-open inside.
+    if (m_dx12Resources.poolHeap) {
+        void* objs[] = { m_dx12Resources.poolHeap };
+        PinDx12ResidencyHigh(d3d12Device, objs, 1);
+    } else {
+        void* objs[16]{};
+        uint32_t numObjs = 0;
+        for (const auto& item : poolPlan) {
+            if (item.target && item.target->resource && numObjs < 16u) {
+                objs[numObjs++] = item.target->resource;
+            }
+        }
+        PinDx12ResidencyHigh(d3d12Device, objs, numObjs);
     }
 
     m_dx12ResourcesCreated.store(true);
