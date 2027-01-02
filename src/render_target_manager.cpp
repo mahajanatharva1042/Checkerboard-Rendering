@@ -287,6 +287,15 @@ struct MinimalD3D12DescriptorHeapDesc {
     uint32_t Flags;
     uint32_t NodeMask;
 };
+
+// ID3D12Heap creation desc: SizeInBytes + Properties + Alignment + Flags.
+struct MinimalD3D12HeapDesc {
+    uint64_t                SizeInBytes;
+    MinimalD3D12HeapProperties Properties;
+    uint64_t                Alignment;
+    uint32_t                Flags;
+};
+static_assert(sizeof(MinimalD3D12HeapDesc) == 48, "D3D12_HEAP_DESC size mismatch");
 static_assert(sizeof(MinimalD3D12DescriptorHeapDesc) == 16, "D3D12_DESCRIPTOR_HEAP_DESC size mismatch");
 
 struct MinimalD3D12SamplerDesc {
@@ -1226,26 +1235,97 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
         return true;
     };
 
-    // Single resource table drives creation (step 2; the placed-heap pool in
-    // step 4 consumes the same plan). Order and failure semantics unchanged.
+    // Single resource table drives creation: placed-heap pool (tier >= 2)
+    // first, committed allocations as the fallback (step 4).
     std::vector<Dx12PlacedPlanItem> poolPlan = BuildDx12PoolPlan(dims);
-    {
-        uint64_t poolHeapSize = 0;
-        uint64_t poolAlignment = 0;
-        if (ComputeDx12PoolLayout(d3d12Device, poolPlan, poolHeapSize, poolAlignment)) {
-            CBR_LOG_INFO("DX12 pool layout: %zu textures, heapSize=%llu bytes, alignment=%llu",
-                         poolPlan.size(),
-                         static_cast<unsigned long long>(poolHeapSize),
-                         static_cast<unsigned long long>(poolAlignment));
-        } else {
-            CBR_LOG_WARN("DX12 pool layout: GetResourceAllocationInfo failed; committed path used.");
+    uint64_t poolHeapSize = 0;
+    uint64_t poolAlignment = 0;
+    const bool poolLayoutOk = ComputeDx12PoolLayout(d3d12Device, poolPlan, poolHeapSize, poolAlignment);
+    if (poolLayoutOk) {
+        CBR_LOG_INFO("DX12 pool layout: %zu textures, heapSize=%llu bytes, alignment=%llu",
+                     poolPlan.size(),
+                     static_cast<unsigned long long>(poolHeapSize),
+                     static_cast<unsigned long long>(poolAlignment));
+    } else {
+        CBR_LOG_WARN("DX12 pool layout: GetResourceAllocationInfo failed; committed path used.");
+    }
+    bool poolPlaced = false;
+    if (poolLayoutOk && m_dx12GpuProfile.resourceHeapTier >= 2u && vmt[28] && vmt[29]) {
+        typedef long (__stdcall *PFN_CreateHeapObj)(void*, const MinimalD3D12HeapDesc*, const GUID*, void**);
+        typedef long (__stdcall *PFN_CreatePlacedResource)(void*, void*, uint64_t, const MinimalD3D12ResourceDesc*, uint32_t, const void*, const GUID*, void**);
+        auto pfnCreateHeapObj = reinterpret_cast<PFN_CreateHeapObj>(vmt[28]);
+        auto pfnCreatePlaced = reinterpret_cast<PFN_CreatePlacedResource>(vmt[29]);
+        static const GUID kIID_ID3D12Heap =
+            { 0x6b3b2502, 0x6e51, 0x45b3, { 0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3 } };
+        MinimalD3D12HeapDesc heapDesc{};
+        heapDesc.SizeInBytes = poolHeapSize;
+        heapDesc.Properties.Type = kD3D12HeapTypeDefault;
+        heapDesc.Properties.CreationNodeMask = 1;
+        heapDesc.Properties.VisibleNodeMask = 1;
+        heapDesc.Alignment = poolAlignment;
+        heapDesc.Flags = 0; // tier >= 2: unified heap allows every category
+        void* poolHeap = nullptr;
+        if (pfnCreateHeapObj(d3d12Device, &heapDesc, &kIID_ID3D12Heap, &poolHeap) >= 0 && poolHeap) {
+            bool placedOk = true;
+            size_t createdCount = 0;
+            {
+                // Internal allocations must not pollute game-resource tracking.
+                ScopedDx12InternalAlloc internalGuard;
+                for (auto& item : poolPlan) {
+                    MinimalD3D12ResourceDesc desc{};
+                    desc.Dimension = kD3D12ResourceDimensionTexture2D;
+                    desc.Width = item.width;
+                    desc.Height = item.height;
+                    desc.DepthOrArraySize = 1;
+                    desc.MipLevels = 1;
+                    desc.Format = item.format;
+                    desc.SampleDesc = { item.samples, 0 };
+                    desc.Layout = kD3D12TextureLayoutUnknown;
+                    desc.Flags = item.flags;
+                    void* res = nullptr;
+                    const long hr = pfnCreatePlaced(d3d12Device, poolHeap, item.heapOffset, &desc,
+                                                    item.initialState, nullptr, &kIID_ID3D12Resource, &res);
+                    if (hr < 0 || !res) {
+                        placedOk = false;
+                        break;
+                    }
+                    item.target->resource = res;
+                    item.target->width = item.width;
+                    item.target->height = item.height;
+                    item.target->format = item.format;
+                    item.target->samples = item.samples;
+                    item.target->currentState = item.initialState;
+                    m_dx12StateTracker.RecordCreate(res, item.initialState);
+                    ++createdCount;
+                }
+                if (!placedOk) {
+                    // Roll back: release placed resources (tracker entries
+                    // included), reset targets, drop the heap, fall back.
+                    for (size_t i = 0; i < createdCount; ++i) {
+                        void* res = poolPlan[i].target->resource;
+                        if (res) m_dx12StateTracker.Erase(res);
+                        *poolPlan[i].target = DX12TextureResource{};
+                    }
+                    ReleaseD3D12Com(poolHeap);
+                }
+            }
+            if (placedOk) {
+                m_dx12Resources.poolHeap = poolHeap;
+                poolPlaced = true;
+                CBR_LOG_INFO("DX12 placed pool ready: heap=%p size=%llu bytes (%zu textures).",
+                             poolHeap, static_cast<unsigned long long>(poolHeapSize), poolPlan.size());
+            } else {
+                CBR_LOG_WARN("DX12 placed pool creation failed; falling back to committed allocations.");
+            }
         }
     }
-    bool poolOk = true;
-    for (const auto& item : poolPlan) {
-        if (!createTex(item.width, item.height, item.format, item.samples, item.flags, item.initialState, *item.target)) {
-            poolOk = false;
-            break;
+    bool poolOk = poolPlaced;
+    if (!poolPlaced) {
+        for (const auto& item : poolPlan) {
+            if (!createTex(item.width, item.height, item.format, item.samples, item.flags, item.initialState, *item.target)) {
+                poolOk = false;
+                break;
+            }
         }
     }
     if (!poolOk) {
@@ -1511,7 +1591,8 @@ void RenderTargetManager::DestroyDX12Resources() {
         m_dx12Resources.srvUavHeap,
         m_dx12Resources.samplerHeap,
         m_dx12Resources.scratchHeap,
-        m_dx12Resources.rtvHeap
+        m_dx12Resources.rtvHeap,
+        m_dx12Resources.poolHeap // released after owned resources (placed pool teardown order)
     };
     {
         std::unique_lock<std::shared_mutex> lock(m_mutex);

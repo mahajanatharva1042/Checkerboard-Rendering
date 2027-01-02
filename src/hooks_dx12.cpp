@@ -892,7 +892,7 @@ long __stdcall Hooked_D3D12CreateCommittedResource(void* device, const void* pHe
     if (!g_Original_D3D12CreateCommittedResource) return kHResultFail;
     const long result = g_Original_D3D12CreateCommittedResource(device, pHeapProperties, heapFlags, pDesc,
                                                                 initialState, pOptimizedClearValue, riid, ppvObject);
-    if (result >= 0 && ppvObject && *ppvObject && pDesc) {
+    if (result >= 0 && ppvObject && *ppvObject && pDesc && !IsInDx12InternalAlloc()) {
         try {
             const auto* desc = static_cast<const MinimalDx12ResourceDesc*>(pDesc);
             DX12ResourceMeta meta{};
@@ -917,7 +917,7 @@ long __stdcall Hooked_D3D12CreatePlacedResource(void* device, void* pHeap, uint6
     if (!g_Original_D3D12CreatePlacedResource) return kHResultFail;
     const long result = g_Original_D3D12CreatePlacedResource(device, pHeap, heapOffset, pDesc, initialState,
                                                              pOptimizedClearValue, riid, ppvObject);
-    if (result >= 0 && ppvObject && *ppvObject && pDesc) {
+    if (result >= 0 && ppvObject && *ppvObject && pDesc && !IsInDx12InternalAlloc()) {
         try {
             const auto* desc = static_cast<const MinimalDx12ResourceDesc*>(pDesc);
             DX12ResourceMeta meta{};
@@ -953,7 +953,7 @@ inline bool Dx12IsHdrColorFormat(uint32_t fmt) {
 }
 
 inline void TryCaptureRenderTarget(void* resource, bool isDepth) {
-    if (!resource) return;
+    if (!resource || IsInDx12InternalAlloc()) return; // CBR's own pool textures are never capture candidates
     auto& rtm = RenderTargetManager::Get();
     DX12ResourceMeta meta{};
     if (!rtm.LookupDX12ResourceMetadata(resource, meta)) return;

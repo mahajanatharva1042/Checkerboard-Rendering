@@ -115,6 +115,20 @@ struct DX12GpuProfile {
     bool     probed{ false };
 };
 
+// Set by RTM while creating CBR's OWN pool allocations so the DX12 hooks
+// skip recording them as game resources (metadata + attachment capture).
+inline bool& Dx12InternalAllocFlag() {
+    thread_local bool flag = false;
+    return flag;
+}
+inline bool IsInDx12InternalAlloc() { return Dx12InternalAllocFlag(); }
+struct ScopedDx12InternalAlloc {
+    ScopedDx12InternalAlloc() { Dx12InternalAllocFlag() = true; }
+    ~ScopedDx12InternalAlloc() { Dx12InternalAllocFlag() = false; }
+    ScopedDx12InternalAlloc(const ScopedDx12InternalAlloc&) = delete;
+    ScopedDx12InternalAlloc& operator=(const ScopedDx12InternalAlloc&) = delete;
+};
+
 // Game-owned attachments captured by the DX12 RTV/DSV creation hooks.
 // The hooks own the COM references (AddRef on capture, Release on replace);
 // this manager only copies the pointers + metadata. Pointers must not be
@@ -140,6 +154,7 @@ struct DX12RenderTargetSet {
     // 1x1 dummy textures bound when a game omits velocity/reactive masks.
     DX12TextureResource dummyFloat;  // R32_FLOAT (reactive/transparency/depth fallback)
     DX12TextureResource dummyFloat2; // R16G16_FLOAT (velocity fallback)
+    void*               poolHeap{ nullptr }; // dedicated placed-resource heap (tier>=2 pool path)
     void*               srvUavHeap{ nullptr };
     void*               samplerHeap{ nullptr };
     // Per-frame scratch CBV/SRV/UAV heap for zero-copy game-resource views
