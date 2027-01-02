@@ -6,6 +6,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include "cbr/config.h"
+#include "cbr/logger.h"
 
 namespace cbr {
 
@@ -71,6 +72,10 @@ public:
     void        SetEnabled(bool enabled) {
         if (enabled && m_antiCheatBlocked.load(std::memory_order_acquire)) {
             m_enabled.store(false, std::memory_order_release);
+            static std::atomic<bool> s_logged{ false }; // log once per process
+            if (!s_logged.exchange(true, std::memory_order_acq_rel)) {
+                CBR_LOG_ERROR("SetEnabled(true) refused: anti-cheat latch is set (one-way).");
+            }
             return;
         }
         m_enabled.store(enabled, std::memory_order_release);

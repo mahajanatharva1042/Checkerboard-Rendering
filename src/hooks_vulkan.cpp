@@ -4056,6 +4056,7 @@ void Hooked_vkCmdDispatch(void* commandBuffer, uint32_t groupCountX, uint32_t gr
 void Hooked_vkCmdBlitImage(void* commandBuffer, void* srcImage, uint32_t srcImageLayout,
                            void* dstImage, uint32_t dstImageLayout,
                            uint32_t regionCount, const void* pRegions, uint32_t filter) {
+    ScopedVulkanHookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_vkCmdBlitImage) return;
     if ((!g_diagF1Cap.done.load(std::memory_order_relaxed) || !g_diag2xCap.done.load(std::memory_order_relaxed)) &&
         CBREngine::Get().IsEnabled()) {
@@ -4696,6 +4697,7 @@ void Hooked_vkCmdSetSampleLocationsEXT(void* commandBuffer, const MinimalVkSampl
 int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t createInfoCount,
                                      const MinimalVkGraphicsPipelineCreateInfo* pCreateInfos,
                                      const void* pAllocator, void** pPipelines) {
+    ScopedVulkanHookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_vkCreateGraphicsPipelines) {
         return kVkErrorInitializationFailed;
     }

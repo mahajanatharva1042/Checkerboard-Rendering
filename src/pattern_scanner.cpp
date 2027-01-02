@@ -295,6 +295,81 @@ const uint8_t* PatternScanner::FindIdaPattern(const uint8_t* base, size_t size, 
     return FindPattern(base, size, reinterpret_cast<const char*>(bytes.data()), mask.c_str(), bytes.size());
 }
 
+const uint8_t* PatternScanner::ScanPeImageBuffer(const uint8_t* base, size_t size, const char* signature, const char* mask) {
+    // P0-8: pure bounds-checked PE parse over a flat buffer (no dereference
+    // of any header field until its containing range is proven in-bounds).
+    if (!base || !signature || !mask) return nullptr;
+    constexpr size_t kDosHeaderSize = 64;    // sizeof(IMAGE_DOS_HEADER)
+    constexpr size_t kELfanewOffset = 60;    // offsetof(IMAGE_DOS_HEADER, e_lfanew)
+    constexpr size_t kNtHeaderFixedSize = 24; // signature (4) + IMAGE_FILE_HEADER (20)
+    constexpr size_t kSectionHeaderSize = 40; // sizeof(IMAGE_SECTION_HEADER)
+    constexpr uint16_t kDosSignature = 0x5A4D;   // IMAGE_DOS_SIGNATURE "MZ"
+    constexpr uint32_t kNtSignature = 0x00004550u; // IMAGE_NT_SIGNATURE "PE\0\0"
+    constexpr uint32_t kScnCntCode = 0x20u;
+    constexpr uint32_t kScnMemExecute = 0x20000000u;
+
+    auto readU16 = [&](size_t off) -> uint16_t {
+        uint16_t v = 0;
+        std::memcpy(&v, base + off, sizeof(v));
+        return v;
+    };
+    auto readU32 = [&](size_t off) -> uint32_t {
+        uint32_t v = 0;
+        std::memcpy(&v, base + off, sizeof(v));
+        return v;
+    };
+    auto readI32 = [&](size_t off) -> int32_t {
+        int32_t v = 0;
+        std::memcpy(&v, base + off, sizeof(v));
+        return v;
+    };
+
+    if (size < kDosHeaderSize) return nullptr; // truncated DOS header
+    if (readU16(0) != kDosSignature) return nullptr;
+
+    // e_lfanew: must point past the DOS header itself and inside the buffer.
+    // Overflow-safe form: compare against (size - needed) instead of adding.
+    const int32_t eLfanew = readI32(kELfanewOffset);
+    if (eLfanew < static_cast<int32_t>(kDosHeaderSize)) return nullptr;
+    const size_t ntOff = static_cast<size_t>(eLfanew);
+    if (ntOff > size || size - ntOff < kNtHeaderFixedSize) return nullptr; // truncated/huge NT header
+    if (readU32(ntOff) != kNtSignature) return nullptr;
+
+    const uint16_t numSections = readU16(ntOff + 6);        // FileHeader.NumberOfSections
+    const uint16_t optHeaderSize = readU16(ntOff + 20);     // FileHeader.SizeOfOptionalHeader
+    if (numSections > 96) return nullptr;
+    // SizeOfImage lives at OptionalHeader+56 on both PE32 and PE32+, so the
+    // optional header must be at least 60 bytes before touching it.
+    if (optHeaderSize < 60) return nullptr;
+    const size_t optOff = ntOff + kNtHeaderFixedSize;
+    if (optHeaderSize > size - optOff) return nullptr; // optional header truncated
+    const size_t sectionTableOff = optOff + optHeaderSize;
+    const size_t sectionTableBytes = static_cast<size_t>(numSections) * kSectionHeaderSize;
+    if (sectionTableBytes > size - sectionTableOff) return nullptr; // section table out of bounds
+
+    const uint32_t sizeOfImage = readU32(optOff + 56);
+    // Clamp every scanned range to SizeOfImage AND to the actual buffer.
+    const size_t bound = sizeOfImage == 0
+        ? size
+        : std::min<size_t>(static_cast<size_t>(sizeOfImage), size);
+
+    for (uint16_t s = 0; s < numSections; ++s) {
+        const size_t secOff = sectionTableOff + static_cast<size_t>(s) * kSectionHeaderSize;
+        const uint32_t characteristics = readU32(secOff + 36);
+        if (!(characteristics & (kScnCntCode | kScnMemExecute))) continue;
+        const uint32_t virtualAddress = readU32(secOff + 12);
+        if (virtualAddress >= bound) continue; // section entirely outside the image
+        const uint32_t virtualSize = readU32(secOff + 8);
+        const uint32_t rawSize = readU32(secOff + 16);
+        const size_t secSizeRaw = virtualSize > 0 ? virtualSize : rawSize;
+        const size_t secSize = std::min(secSizeRaw, bound - virtualAddress);
+        if (secSize == 0) continue;
+        const uint8_t* found = FindPattern(base + virtualAddress, secSize, signature, mask);
+        if (found) return found;
+    }
+    return nullptr;
+}
+
 const uint8_t* PatternScanner::ResolveRipRelative(const uint8_t* instructionAddress, size_t instructionLength, size_t displacementOffset) {
     // Defect #45: overflow-safe bounds (displacementOffset + 4 could wrap).
     if (!instructionAddress || displacementOffset > instructionLength ||
@@ -374,9 +449,11 @@ const uint8_t* PatternScanner::ScanModule(const char* moduleName, const char* si
         auto dosHeader = reinterpret_cast<const IMAGE_DOS_HEADER*>(hMod);
         if (dosHeader->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
 
-        // Defect #46: bound e_lfanew before forming the NT-header pointer
-        // (negative/huge values must never wrap the address computation).
-        if (dosHeader->e_lfanew < 0 || dosHeader->e_lfanew >= (1 << 24)) return nullptr;
+        // Defect #46 / P0-8: bound e_lfanew before forming the NT-header
+        // pointer (negative/huge values must never wrap the address
+        // computation; it must also clear the DOS header itself).
+        if (dosHeader->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) ||
+            dosHeader->e_lfanew >= (1 << 24)) return nullptr;
         const auto* ntHeaderAddr = reinterpret_cast<const uint8_t*>(hMod) + dosHeader->e_lfanew;
         MEMORY_BASIC_INFORMATION ntMbi{};
         if (!VirtualQuery(ntHeaderAddr, &ntMbi, sizeof(ntMbi)) || ntMbi.State != MEM_COMMIT ||

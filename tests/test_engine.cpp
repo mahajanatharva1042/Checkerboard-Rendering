@@ -431,6 +431,13 @@ static void RunAutoTests() {
     CHECK(!e.TryInstallHooks());
     CHECK(g_vulkanAttempts.load() == 0);
     CHECK(g_dx12Attempts.load() == 0);
+
+    // P0-7: late anti-cheat detection latches one-way; a later
+    // SetEnabled(true) (hotkey/config reload) must stay disabled.
+    // Placed last: the latch is process-lifetime by design.
+    e.MarkAntiCheatBlocked();
+    e.SetEnabled(true);
+    CHECK(!e.IsEnabled());
 }
 
 int main(int argc, char** argv) {

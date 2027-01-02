@@ -194,7 +194,9 @@ bool CBREngine::Initialize() {
 
         // 2a. Anti-Cheat & Online Safety Verification: refuse execution if anti-cheat or online DLLs are detected
         const bool blocked = CheckAntiCheatModules();
-        m_antiCheatBlocked.store(blocked, std::memory_order_release);
+        // P0-7: one-way latch — a re-Initialize() after a block must never
+        // clear it back to false.
+        if (blocked) m_antiCheatBlocked.store(true, std::memory_order_release);
         m_startupAntiCheatChecked.store(true, std::memory_order_release);
         if (blocked) {
             CBR_LOG_ERROR("CRITICAL: CBREngine initialization refused due to detected anti-cheat / online security modules.");

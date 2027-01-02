@@ -25,6 +25,16 @@ public:
     // Convenience method scanning memory with an IDA-style pattern string.
     static const uint8_t* FindIdaPattern(const uint8_t* base, size_t size, std::string_view idaPattern);
 
+    // P0-8: bounds-checked scan of an in-memory PE image buffer. Validates
+    // the DOS header, e_lfanew (>= sizeof(IMAGE_DOS_HEADER), overflow-safe
+    // subtraction against the buffer size), the NT signature, and the
+    // section table before reading anything; every executable section range
+    // is clamped to OptionalHeader.SizeOfImage (and to the buffer). Pure
+    // byte-offset parsing: no VirtualQuery/SEH, works on every platform and
+    // is directly unit-testable with synthetic malformed images. Returns
+    // nullptr on any malformed input.
+    static const uint8_t* ScanPeImageBuffer(const uint8_t* base, size_t size, const char* signature, const char* mask);
+
     // Resolves standard x64 RIP-relative offset:
     // instruction at `instructionAddress` of `instructionLength` bytes with 32-bit displacement at `displacementOffset`
     // Target = instructionAddress + instructionLength + *(int32_t*)(instructionAddress + displacementOffset)

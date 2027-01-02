@@ -1133,6 +1133,71 @@ static void TestPatternScanner() {
     CHECK(PatternScanner::FindIdaPattern(nullptr, 16, "48 8B") == nullptr);
     CHECK(PatternScanner::FindIdaPattern(mockMemory, 4, "48 8B 05 ? ? ? ?") == nullptr);
     CHECK(PatternScanner::FindIdaPattern(mockMemory, sizeof(mockMemory), "? 8B 05 ? ? 00 00") == mockMemory + 3);
+
+    // 6. P0-8: synthetic PE images fed to the bounds-checked buffer scanner.
+    // Malformed headers must yield a safe nullptr (zero crashes/OOB reads);
+    // a well-formed image must find the pattern inside its .text section.
+    {
+        constexpr size_t kImgSize = 0x4000;
+        constexpr size_t kNtOff = 0x80;
+        constexpr size_t kOptOff = kNtOff + 24;
+        constexpr size_t kOptSize = 240; // PE32+ optional header
+        constexpr size_t kSecOff = kOptOff + kOptSize;
+        auto put16 = [](uint8_t* img, size_t off, uint16_t v) { std::memcpy(img + off, &v, sizeof(v)); };
+        auto put32 = [](uint8_t* img, size_t off, uint32_t v) { std::memcpy(img + off, &v, sizeof(v)); };
+        auto putI32 = [](uint8_t* img, size_t off, int32_t v) { std::memcpy(img + off, &v, sizeof(v)); };
+        auto makeImage = [&]() {
+            std::vector<uint8_t> img(kImgSize, 0);
+            put16(img.data(), 0, 0x5A4D);                    // MZ
+            putI32(img.data(), 60, static_cast<int32_t>(kNtOff));
+            put32(img.data(), kNtOff, 0x00004550u);          // PE\0\0
+            put16(img.data(), kNtOff + 6, 1);                // NumberOfSections
+            put16(img.data(), kNtOff + 20, static_cast<uint16_t>(kOptSize));
+            put32(img.data(), kOptOff + 56, 0x3000);         // SizeOfImage
+            put32(img.data(), kSecOff + 8, 0x1000);          // VirtualSize
+            put32(img.data(), kSecOff + 12, 0x1000);         // VirtualAddress
+            put32(img.data(), kSecOff + 16, 0x1000);         // SizeOfRawData
+            put32(img.data(), kSecOff + 36, 0x60000020u);    // CODE | EXECUTE | READ
+            img[0x1010] = 0x48; img[0x1011] = 0x8B; img[0x1012] = 0x05;
+            return img;
+        };
+        const char sig3[] = { static_cast<char>(0x48), static_cast<char>(0x8B), static_cast<char>(0x05) };
+        const std::vector<uint8_t> good = makeImage();
+        CHECK(PatternScanner::ScanPeImageBuffer(good.data(), good.size(), sig3, "xxx") == good.data() + 0x1010);
+        CHECK(PatternScanner::ScanPeImageBuffer(nullptr, good.size(), sig3, "xxx") == nullptr);
+        CHECK(PatternScanner::ScanPeImageBuffer(good.data(), 32, sig3, "xxx") == nullptr); // truncated DOS
+
+        std::vector<uint8_t> bad = good;
+        put16(bad.data(), 0, 0x1234); // bad MZ
+        CHECK(PatternScanner::ScanPeImageBuffer(bad.data(), bad.size(), sig3, "xxx") == nullptr);
+
+        bad = good; putI32(bad.data(), 60, -1); // negative e_lfanew
+        CHECK(PatternScanner::ScanPeImageBuffer(bad.data(), bad.size(), sig3, "xxx") == nullptr);
+        bad = good; putI32(bad.data(), 60, 32); // e_lfanew inside the DOS header
+        CHECK(PatternScanner::ScanPeImageBuffer(bad.data(), bad.size(), sig3, "xxx") == nullptr);
+        bad = good; putI32(bad.data(), 60, 0x7FFFFFFF); // huge e_lfanew (overflow probe)
+        CHECK(PatternScanner::ScanPeImageBuffer(bad.data(), bad.size(), sig3, "xxx") == nullptr);
+        bad = good; putI32(bad.data(), 60, static_cast<int32_t>(bad.size() - 8)); // truncated NT
+        CHECK(PatternScanner::ScanPeImageBuffer(bad.data(), bad.size(), sig3, "xxx") == nullptr);
+        bad = good; put32(bad.data(), kNtOff, 0xDEADBEEFu); // bad NT signature
+        CHECK(PatternScanner::ScanPeImageBuffer(bad.data(), bad.size(), sig3, "xxx") == nullptr);
+        bad = good; put16(bad.data(), kNtOff + 6, 200); // implausible section count
+        CHECK(PatternScanner::ScanPeImageBuffer(bad.data(), bad.size(), sig3, "xxx") == nullptr);
+        bad = good; put16(bad.data(), kNtOff + 20, 0xFFFF); // optional header runs past buffer
+        CHECK(PatternScanner::ScanPeImageBuffer(bad.data(), bad.size(), sig3, "xxx") == nullptr);
+        bad = good; put32(bad.data(), kSecOff + 12, 0x9000); // section RVA outside SizeOfImage
+        CHECK(PatternScanner::ScanPeImageBuffer(bad.data(), bad.size(), sig3, "xxx") == nullptr);
+        bad = good; put32(bad.data(), kOptOff + 56, 0x1000); // SizeOfImage ends at section start: clamped to empty
+        CHECK(PatternScanner::ScanPeImageBuffer(bad.data(), bad.size(), sig3, "xxx") == nullptr);
+        bad = good; put32(bad.data(), kSecOff + 36, 0x40000040u); // non-executable section: not scanned
+        CHECK(PatternScanner::ScanPeImageBuffer(bad.data(), bad.size(), sig3, "xxx") == nullptr);
+
+        // Oversized section clamped to the buffer: pattern still found, no OOB read.
+        bad = good;
+        put32(bad.data(), kSecOff + 8, 0xFFFFFFFFu);
+        put32(bad.data(), kOptOff + 56, 0x7FFFFFFFu);
+        CHECK(PatternScanner::ScanPeImageBuffer(bad.data(), bad.size(), sig3, "xxx") == bad.data() + 0x1010);
+    }
 }
 
 static void TestCrashHandler(const fs::path& dir) {

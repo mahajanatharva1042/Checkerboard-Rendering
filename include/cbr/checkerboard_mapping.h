@@ -81,6 +81,12 @@ constexpr float GetQuarterViewportShiftX(uint32_t frameIndex, int32_t shiftDir =
     if (shiftDir == 0) return 0.0f;
     return (frameIndex & 1u) ? (-0.5f * static_cast<float>(shiftDir > 0 ? 1 : -1)) : 0.0f;
 }
+// P0-5 compile-time proof of the sentinel contract (odd frames shift by
+// -0.5*shiftDir; even frames and the sentinel never shift).
+static_assert(GetQuarterViewportShiftX(1u, 0) == 0.0f, "P0-5: shiftDir==0 sentinel must not shift");
+static_assert(GetQuarterViewportShiftX(1u, 1) == -0.5f, "P0-5: odd frame, dir +1");
+static_assert(GetQuarterViewportShiftX(1u, -1) == 0.5f, "P0-5: odd frame, dir -1");
+static_assert(GetQuarterViewportShiftX(0u, 1) == 0.0f, "P0-5: even frames never shift");
 
 struct CheckerboardSample {
     bool     active;   // true if a native sample exists for this target pixel this frame
