@@ -1748,6 +1748,36 @@ void TestHookedStateTrackingAndRestore(Fixture& fx) {
         std::printf("  SKIP hook-reset-pso subtest: blit DXIL unavailable\n");
     }
 
+    // Pool assertions: the ExecuteCommandLists detour created RTM's DX12
+    // resources during the flushes above via the placed-pool path. Internal
+    // allocations must neither appear in the game metadata map nor be
+    // captured as scene attachments, and residency pinning (in creation)
+    // must stay validation-clean.
+    {
+        std::printf("  [hook] placed-pool assertions...\n");
+        const auto rtmRes = cbr::RenderTargetManager::Get().GetDX12Resources();
+        CHECK(rtmRes.poolHeap != nullptr, "dedicated placed pool heap must exist (tier>=2)");
+        cbr::DX12ResourceMeta internalMeta{};
+        CHECK(!cbr::RenderTargetManager::Get().LookupDX12ResourceMetadata(rtmRes.quarterColor.resource, internalMeta),
+              "internal pool texture leaked into game metadata map");
+        const auto capturedNow = cbr::RenderTargetManager::Get().GetDX12CapturedAttachments();
+        CHECK(capturedNow.color != rtmRes.quarterColor.resource, "internal pool texture captured as scene color");
+        fx.CountValidationErrors("hook-pool-create");
+
+        // Resize/recreate cycle: destroy (resources -> heap) and recreate at
+        // the live dims with hooks still installed; zero validation errors.
+        cbr::RenderTargetManager::Get().DestroyDX12Resources();
+        CHECK(!cbr::RenderTargetManager::Get().AreDX12ResourcesCreated(), "pool destroyed");
+        CHECK(cbr::RenderTargetManager::Get().GetDX12Resources().quarterColor.resource == nullptr,
+              "pool quarter texture released on destroy");
+        CHECK(cbr::RenderTargetManager::Get().CreateDX12Resources(fx.device.Get()), "pool recreated");
+        const auto rtmRes2 = cbr::RenderTargetManager::Get().GetDX12Resources();
+        CHECK(rtmRes2.poolHeap != nullptr, "recreated placed pool heap must exist");
+        CHECK(rtmRes2.quarterColor.resource != nullptr, "recreated quarter texture must exist");
+        fx.ExecuteAndWait();
+        fx.CountValidationErrors("hook-pool-recreate");
+    }
+
     // Teardown regression: InstallDX12Hooks -> HookManager::Shutdown must
     // complete (guards the m_lifecycleMutex self-deadlock where Shutdown
     // holds the lock while UninstallDX12Hooks used to re-acquire it).
