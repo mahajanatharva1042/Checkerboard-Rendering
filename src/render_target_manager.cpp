@@ -1018,6 +1018,13 @@ static DX12GpuProfile QueryDX12GpuProfile(void* d3d12Device) {
             prof.nativeFp16 = opts4.native16 != 0u;
         }
     }
+    {
+        // D3D12_FEATURE_SHADER_MODEL (id 7): single D3D_SHADER_MODEL word.
+        uint32_t shaderModel = 0;
+        if (pfnCheck(d3d12Device, 7u /* D3D12_FEATURE_SHADER_MODEL */, &shaderModel, static_cast<uint32_t>(sizeof(shaderModel))) >= 0) {
+            prof.shaderModel = shaderModel;
+        }
+    }
     prof.probed = true;
     return prof;
 }
@@ -1164,10 +1171,10 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
     }
 #if defined(_WIN32)
     m_dx12GpuProfile = QueryDX12GpuProfile(d3d12Device);
-    CBR_LOG_INFO("DX12 GPU profile: UMA=%d cacheCoherentUMA=%d nativeFp16=%d msaa64Kb=%d heapTier=%u",
+    CBR_LOG_INFO("DX12 GPU profile: UMA=%d cacheCoherentUMA=%d nativeFp16=%d msaa64Kb=%d heapTier=%u shaderModel=0x%x",
                  m_dx12GpuProfile.isUma ? 1 : 0, m_dx12GpuProfile.cacheCoherentUma ? 1 : 0,
                  m_dx12GpuProfile.nativeFp16 ? 1 : 0, m_dx12GpuProfile.msaa64KbAligned ? 1 : 0,
-                 m_dx12GpuProfile.resourceHeapTier);
+                 m_dx12GpuProfile.resourceHeapTier, m_dx12GpuProfile.shaderModel);
 #endif
     // Defect #72 (DX12 mirror): refuse stale/default/zero extents before
     // destroying anything or touching the device (fail-open).

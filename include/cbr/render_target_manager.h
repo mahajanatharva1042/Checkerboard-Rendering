@@ -112,6 +112,7 @@ struct DX12GpuProfile {
     bool     nativeFp16{ false };         // SM6.2 native fp16 ops supported
     bool     msaa64KbAligned{ false };
     uint32_t resourceHeapTier{ 1 };       // 1 = split RT/non-RT heaps, 2 = unified
+    uint32_t shaderModel{ 0 };            // D3D_SHADER_MODEL (0x60=6.0, 0x62=6.2); 0 = unknown
     bool     probed{ false };
 };
 

@@ -2395,6 +2395,16 @@ bool ReconstructionPass::CreateDX12Pipeline() {
         }
     }
 
+    // SM 6.2 gate: native FP16 ops alone are insufficient — the device must
+    // also report Shader Model 6.2+ (RTM profile probe; unknown = allow,
+    // matching pre-profile behavior on exotic drivers).
+    if (native16Supported) {
+        const DX12GpuProfile prof = RenderTargetManager::Get().GetDX12GpuProfile();
+        if (prof.probed && prof.shaderModel != 0u && prof.shaderModel < 0x62u) {
+            native16Supported = false;
+        }
+    }
+
     // 1. Load precompiled DXIL/CSO (SM 6.2 FP16 variant first when supported),
     //    otherwise compile shaders/cbr_reconstruct.hlsl via d3dcompiler_47 (H-06).
     const bool singleSampleMode = (RenderTargetManager::Get().GetDimensions().msaaSamples == 1u);

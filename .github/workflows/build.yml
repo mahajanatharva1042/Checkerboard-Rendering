@@ -72,13 +72,13 @@ jobs:
           command -v dxc >/dev/null 2>&1 || { echo "::error::dxc missing after pinned install"; exit 1; }
           dxc -T cs_6_0 -E CSMain shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct.dxil
           dxc -T cs_6_0 -E CSMain -DCBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct_1x.dxil
-          dxc -T cs_6_2 -E CSMain -enable-16bit-types -DCBR_USE_FP16=1 shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct_fp16.dxil
+          dxc -T cs_6_2 -E CSMain -enable-16bit-types -HV 2018 -DCBR_USE_FP16=1 shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct_fp16.dxil
           dxc -T cs_6_0 -E CSMain shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x.dxil
-          dxc -T cs_6_2 -E CSMain -enable-16bit-types -DCBR_USE_FP16=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_fp16.dxil
+          dxc -T cs_6_2 -E CSMain -enable-16bit-types -HV 2018 -DCBR_USE_FP16=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_fp16.dxil
           dxc -T cs_6_0 -E CSMain -DCBR_NO_LDS=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_nolds.dxil
-          dxc -T cs_6_2 -E CSMain -enable-16bit-types -DCBR_USE_FP16=1 -DCBR_NO_LDS=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_nolds_fp16.dxil
+          dxc -T cs_6_2 -E CSMain -enable-16bit-types -HV 2018 -DCBR_USE_FP16=1 -DCBR_NO_LDS=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_nolds_fp16.dxil
           dxc -T cs_6_0 -E CSMain -DCBR_DIRECT_OUT=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_direct.dxil
-          dxc -T cs_6_2 -E CSMain -enable-16bit-types -DCBR_USE_FP16=1 -DCBR_DIRECT_OUT=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_direct_fp16.dxil
+          dxc -T cs_6_2 -E CSMain -enable-16bit-types -HV 2018 -DCBR_USE_FP16=1 -DCBR_DIRECT_OUT=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_direct_fp16.dxil
           dxc -T vs_6_0 -E VSMain shaders/cbr_blit.hlsl -Fo shaders/spv/cbr_blit_vs.dxil
           dxc -T ps_6_0 -E PSMain shaders/cbr_blit.hlsl -Fo shaders/spv/cbr_blit_ps.dxil
       - name: Unit tests & headless Vulkan Lavapipe compute test
@@ -153,11 +153,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $dxc -T cs_6_0 -E CSMain -D CBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.hlsl -Fo shaders/cbr_reconstruct_1x.dxil
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $dxc -T cs_6_2 -E CSMain -enable-16bit-types -D CBR_USE_FP16=1 shaders/cbr_reconstruct.hlsl -Fo shaders/cbr_reconstruct_fp16.dxil
+          & $dxc -T cs_6_2 -E CSMain -enable-16bit-types -HV 2018 -D CBR_USE_FP16=1 shaders/cbr_reconstruct.hlsl -Fo shaders/cbr_reconstruct_fp16.dxil
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $dxc -T cs_6_0 -E CSMain shaders/cbr_temporal_1x.hlsl -Fo shaders/cbr_temporal_1x.dxil
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $dxc -T cs_6_2 -E CSMain -enable-16bit-types -D CBR_USE_FP16=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/cbr_temporal_1x_fp16.dxil
+          & $dxc -T cs_6_2 -E CSMain -enable-16bit-types -HV 2018 -D CBR_USE_FP16=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/cbr_temporal_1x_fp16.dxil
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $dxc -T cs_6_0 -E CSMain -D CBR_NO_LDS=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/cbr_temporal_1x_nolds.dxil
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
