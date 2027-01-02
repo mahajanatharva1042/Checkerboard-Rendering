@@ -6,7 +6,7 @@ permissions:
 
 on:
   push:
-    branches: [ main, master, feature/cbr-pipeline, 'feature/**', 'feat/**', 'fix/**' ]
+    branches: [ main, master, feature/cbr-pipeline, 'feature/**', 'feat/**', 'fix/**', 'docs/**' ]
     tags:
       - 'v*'
   pull_request:
@@ -226,6 +226,10 @@ jobs:
           Remove-Item "package/cbr/bin" -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path "package/cbr/shaders" | Out-Null
           Copy-Item "shaders\*" -Destination "package/cbr/shaders" -Recurse -Force
+          if (Test-Path "presets") {
+            New-Item -ItemType Directory -Force -Path "package/cbr/presets" | Out-Null
+            Copy-Item "presets\*" -Destination "package/cbr/presets" -Recurse -Force
+          }
           $installText = @(
             "================================================================================",
             "Checkerboard Rendering (CBR)",
@@ -242,8 +246,11 @@ jobs:
             "   ├── dinput8.dll",
                        "   ├── cbr.asi",
             "   ├── cbr.ini",
-            "   └── shaders/",
-            "3. (Optional) Adjust display resolution in cbr.ini (default 3840x2160 for 4K).",
+            "   ├── shaders/",
+            "   └── presets/ (optional: copy-rename your pick to cbr.ini)",
+            "3. (Optional) Adjust display resolution in cbr.ini (default 3840x2160 for 4K),",
+            "   or copy presets/cbr_2x_msaa.ini (discrete 1440p/4K) or presets/fsr2_1x_igpu.ini",
+            "   (Vega 7 / 1080p iGPU) over cbr.ini.",
             "4. Launch the game in offline single-player mode.",
             "   Check 'cbr.log' in the game folder to verify mod initialization.",
             "   In-game hotkeys: F11 / Insert toggles Telemetry OSD, F9 cycles DebugView (0..7).",

@@ -156,11 +156,12 @@ build-dxtest/bin/Release/cbr_dx12_warp.exe
    scene attachment state before barriers are emitted (unknown ⇒ fail-open
    no-op, visible as "no dispatch" in `cbr.log`). Check the first-call ABI
    log lines (`FSR2 DX12 dispatch ABI check`, capture READY line).
-3. **FSR 2 output format:** interception requires an
-   `R16G16B16A16_FLOAT` output (history copy; no `DIRECT_OUT` on DX12). If
-   RDR2's DX12 FSR 2 outputs `R11G11B10_FLOAT`, temporal interception stays
-   bypassed until a format-converting copy pass is added. Variable ratios
-   are supported (render ≤ output), mirroring the Vulkan guards.
+3. **FSR 2 output format:** the temporal dispatch writes history directly
+   (`R11G11B10_FLOAT` ping-pong) and reaches the game output via the
+   direct-out variant (same-format UAV write) or a graphics blit
+   (format-converting); a raw copy is used only on exact format match.
+   Variable ratios are supported (render ≤ output), mirroring the Vulkan
+   guards.
 4. **Descriptor-heap clobbering after FSR 2:** our dispatch (like native
    FSR 2) replaces the command list's heaps/root state; verify the game
    restores its own state after `ffxFsr2ContextDispatch` returns.
@@ -172,3 +173,40 @@ build-dxtest/bin/Release/cbr_dx12_warp.exe
    intentionally stays fail-open; the FSR 2 temporal path is unaffected.
 7. **84c5894 reactive-mask behavior on Vega 7** (carried over from Vulkan):
    confirm mask dampening looks correct at `InterceptFsr2 = true`.
+
+## Placed-heap resource pool, GPU profile & RootSig 1.1 (implementation details)
+
+Moved here from the root README (see `## VRAM Footprint Breakdown` there for the
+computed totals per resolution/tier):
+
+- **GPU profile probe** (`RenderTargetManager::QueryDX12GpuProfile`, logged as
+  `DX12 GPU profile:`): UMA/cache-coherent UMA (`ARCHITECTURE`), native FP16
+  (`OPTIONS4`, feature 23), MSAA 64K alignment, resource heap tier (`OPTIONS`),
+  and shader model (`SHADER_MODEL`, feature 7; `0x60` = 6.0, `0x62` = 6.2).
+- **Shader selection:** SM 6.2 FP16 DXIL is chosen only when native FP16 ops
+  are reported **and** the probed shader model is ≥ 6.2; otherwise SM 6.0 FP32.
+  Vega 7 takes the FP16 path, GTX 1080 Ti the FP32 path. The chosen variant is
+  logged (`DX12 compute shader variant:`) and shared with the temporal pipeline.
+- **Placed pool:** one resource table (`BuildDx12PoolPlan`) drives allocation.
+  Tier ≥ 2 devices use a single unified default heap; tier < 2 splits into
+  `ALLOW_ONLY_NON_RT_DS_TEXTURES` (`0x44`) + `ALLOW_ONLY_RT_DS_TEXTURES`
+  (`0x84`) heaps. Layout/sizes come from `GetResourceAllocationInfo`; any
+  placed failure rolls back (resources before heaps) and falls back to
+  per-texture committed allocations. History ping-pong is `R11G11B10_FLOAT`;
+  the temporal direct-out variant (or a blit) converts to the game's
+  `RGBA16F` output. Pool objects are pinned at `SetResidencyPriority(HIGH)`
+  via `ID3D12Device1` (process video-memory reservation is never touched).
+  Internal allocations run under a thread-local guard so the detours never
+  record CBR's own textures as game attachments.
+- **Teardown order:** `DestroyDX12Resources` publishes an empty resource set
+  under the writer lock first (snapshot readers can never copy a pointer being
+  released), then releases every placed `ID3D12Resource` strictly before the
+  backing `ID3D12Heap`s.
+- **Root signatures 1.1:** serialized via `D3D12SerializeVersionedRootSignature`
+  with fallback to 1.0 (flags dropped) on older runtimes. Read-only SRV ranges
+  carry `DATA_STATIC_WHILE_SET_AT_EXECUTE`; UAV ranges are unflagged. Samplers
+  are static in all four signatures (reconstruct, temporal, temporal-direct,
+  blit) — no sampler heap binding at dispatch.
+- **`HistoryFilter = auto`** resolves to bilinear (1-tap, no-LDS) on UMA/APU
+  profiled devices and Catmull-Rom elsewhere; both variants are dispatched in
+  the WARP CI test.
